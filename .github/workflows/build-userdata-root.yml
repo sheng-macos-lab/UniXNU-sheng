@@ -135,3 +135,26 @@ jobs:
           compression-level: 0
           if-no-files-found: ignore
           retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: userdata-root-part-ag
+          path: dist/userdata-root.img.zst.part-ag
+          compression-level: 0
+          if-no-files-found: ignore
+          retention-days: 1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: userdata-root-part-ah
+          path: dist/userdata-root.img.zst.part-ah
+          compression-level: 0
+          if-no-files-found: ignore
+          retention-days: 1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: userdata-root-part-ai
+          path: dist/userdata-root.img.zst.part-ai
+          compression-level: 0
+          if-no-files-found: ignore
+          retention-days: 1
