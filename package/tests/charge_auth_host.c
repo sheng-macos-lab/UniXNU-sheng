@@ -36,7 +36,7 @@ static unsigned answer(struct firmware *f, const uint8_t *request, unsigned byte
     memset(reply,0,52); store(reply,32778); store(reply+4,1); store(reply+8,opcode); store(reply+12,property);
     if (opcode==0x51) {
         if (property==1) memcpy(f->gauge_challenge[request[48]],request+16,32);
-        else if (property==3 || property==0xa5) f->gauges|=property==3?1:2;
+        else if (property==3 || property==0xa6) f->gauges|=property==3?1:2;
         else if (property>=0x0d && property<=0x11) {
             f->vdm=property-0x0c;
             if (property==0x10) {
@@ -64,7 +64,7 @@ static unsigned answer(struct firmware *f, const uint8_t *request, unsigned byte
     }
     uint32_t value=0;
     if (property==3) value=f->gauges&1;
-    else if (property==0xa5) value=(f->gauges>>1)&1;
+    else if (property==0xa6) value=(f->gauges>>1)&1;
     else if (property==0x17) {
         if (!f->first_svid_step) f->first_svid_step=++f->step;
         if (f->require_host_for_svid && !f->host_role_seen) value=0;
@@ -91,7 +91,7 @@ static void complete(ShengChargeAuth *a, struct firmware *f, uint64_t *time) {
         if (!bytes) {now++; continue;}
         unsigned n=answer(f,request,bytes,reply);
         if (guard==1) {
-            store(reply+12,0xa5);
+            store(reply+12,0xa6);
             require(!sheng_charge_auth_receive(a,reply,n,now) && a->pending,"Unrelated GLINK answer consumed the authentication request");
             store(reply+12,3);
         }
@@ -280,7 +280,7 @@ static void sharkywoa_parity(void) {
             if (op == 0x51 && prop >= 0x0d && prop <= 0x11) saw_vdm = 1;
             memset(reply, 0, sizeof reply);
             store(reply, 32778); store(reply + 4, 1); store(reply + 8, op); store(reply + 12, prop);
-            if (op == 0x50 && (prop == 3 || prop == 0xa5 || prop == 0x18 || prop == 0x2b)) store(reply + 16, 1);
+            if (op == 0x50 && (prop == 3 || prop == 0xa6 || prop == 0x18 || prop == 0x2b)) store(reply + 16, 1);
             require(sheng_charge_auth_receive(&a, reply, 24, now), "already-verified reply rejected");
         }
         require(saw_pd_ver && saw_fastchg && !saw_pdo2 && !saw_vdm && a.adapter_verified == 1 && a.state == ChargeDone,
@@ -301,7 +301,7 @@ static void sharkywoa_parity(void) {
             if (a.state == ChargeAdapterCheck && prop == 0x19 && op == 0x50) {saw_pdo2 = 1; break;}
             memset(reply, 0, sizeof reply);
             store(reply, 32778); store(reply + 4, 1); store(reply + 8, op); store(reply + 12, prop);
-            if (op == 0x50 && (prop == 3 || prop == 0xa5 || prop == 0x18)) store(reply + 16, 1);
+            if (op == 0x50 && (prop == 3 || prop == 0xa6 || prop == 0x18)) store(reply + 16, 1);
             sheng_charge_auth_receive(&a, reply, 24, now);
         }
         require(saw_pdo2, "PD_VERIFIED=1 && FASTCHGMODE=0 did not proceed to PDO2");
@@ -328,7 +328,7 @@ static void sharkywoa_parity(void) {
             if (prop == 0x17 && op == 0x50 && a.state == ChargeAdapterCheck) {saw_svid = 1; break;}
             memset(reply, 0, sizeof reply);
             store(reply, 32778); store(reply + 4, 1); store(reply + 8, op); store(reply + 12, prop);
-            if (op == 0x50 && (prop == 3 || prop == 0xa5)) store(reply + 16, 1);
+            if (op == 0x50 && (prop == 3 || prop == 0xa6)) store(reply + 16, 1);
             else if (op == 0x50 && prop == 0x19) store(reply + 16, 0x2d12c);
             sheng_charge_auth_receive(&a, reply, 24, now);
         }

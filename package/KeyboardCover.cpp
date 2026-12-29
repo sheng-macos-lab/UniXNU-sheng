@@ -400,6 +400,11 @@ public:
         // palm contacts without hardware confidence are lifted in wn8030_touchpad_report / KeyboardProbe.cpp).
         if (!setProperty("HIDDefaultBehavior", true)) return false;
 #if NATIVE_COVER_POINTER
+        // Declare standard US ANSI keyboard metadata so KeyboardSetupAssistant does not prompt on every boot.
+        setProperty("CountryCode", static_cast<unsigned long long>(33), 32);
+        setProperty("KeyboardType", static_cast<unsigned long long>(40), 32);
+#endif
+#if NATIVE_COVER_POINTER
         // Child-before-parent startup: start ShengTrackpadCover before this->IOHIDDevice::start(provider) registers
         // ShengKeyboardCover, and terminate + release the child if parent registration fails.
         trackpad = new ShengTrackpadCover;

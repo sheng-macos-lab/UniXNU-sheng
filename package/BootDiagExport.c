@@ -20,6 +20,63 @@
 extern int boot_diag_request;
 extern volatile int boot_diag_status;
 SYSCTL_DECL(_kern);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern void sheng_pen_update(unsigned, unsigned);
+extern unsigned native_hid_pen_options(unsigned, bool);
+extern bool native_hid_pen_options_valid(unsigned);
+extern void native_hid_pen_keymap_ready(unsigned);
+extern void native_hid_pen_ble_telemetry(uint64_t out[6]) __attribute__((weak_import));
+extern void native_hid_pen_ble_last_id(uint32_t *vid, uint32_t *pid) __attribute__((weak_import));
+extern volatile uint32_t native_pen_thp_diag[8] __attribute__((weak_import));
+static int unixnu_pen_motion SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  unsigned enabled = 0;
+  if (!PE_parse_boot_argn("touch-pen", &enabled, sizeof enabled) || enabled != 1) return ENOTSUP;
+  int value = (int)native_hid_pen_options(0, false);
+  const int result = sysctl_handle_int(oidp, &value, 0, req);
+  if (result || !req->newptr) return result;
+  if (value < 0 || !native_hid_pen_options_valid((unsigned)value)) return EINVAL;
+  native_hid_pen_options((unsigned)value, true);
+  return 0;
+}
+static const char d_pen_motion[] BDE_DC = "Focus Pen scroll percent and stabilization level";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_motion, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_pen_motion, "I", d_pen_motion);
+
+static int unixnu_pen_ble_state SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  unsigned enabled = 0;
+  if (!PE_parse_boot_argn("touch-pen", &enabled, sizeof enabled) || enabled != 1) return ENOTSUP;
+  uint64_t state[6] = {1, 0, 0, 0, 0, 0};
+  if (&native_hid_pen_ble_telemetry) native_hid_pen_ble_telemetry(state);
+  return SYSCTL_OUT(req, state, sizeof state);
+}
+static const char d_pen_ble[] BDE_DC = "Read-only Focus Pen kernel BLE pressure and barrel telemetry";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_ble_state, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_pen_ble_state, "S", d_pen_ble);
+
+static int unixnu_pen_input SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  unsigned enabled = 0;
+  if (!PE_parse_boot_argn("touch-pen", &enabled, sizeof enabled) || enabled != 1) return ENOTSUP;
+  if (!req->newptr || req->newlen != 2 * sizeof(uint32_t)) return EINVAL;
+  uint32_t sample[2];
+  const int result = SYSCTL_IN(req, sample, sizeof sample);
+  if (result) return result;
+  if (sample[0] > 2) return EINVAL;
+  if (sample[0] == 2) {
+    if (sample[1] && !native_hid_pen_options_valid(sample[1])) return EINVAL;
+    native_hid_pen_keymap_ready(sample[1]);
+    return 0;
+  }
+  if (sample[1] > (sample[0] == 0 ? 8191u : 7u)) return EINVAL;
+  sheng_pen_update(sample[0], sample[1]);
+  return 0;
+}
+static const char d_pen_input[] BDE_DC = "Local Focus Pen pressure and barrel state";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_input, CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_pen_input, "S", d_pen_input);
+#endif
 static const char d_diag_req[] BDE_DC = "Request one enabled diagnostic export";
 static const char d_diag_st[] BDE_DC = "Diagnostic export state";
 SYSCTL_INT(_kern, OID_AUTO, unixnu_diag_request, CTLFLAG_RW | CTLFLAG_LOCKED,
