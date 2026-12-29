@@ -1,0 +1,137 @@
+name: build-userdata-root
+
+on:
+  workflow_dispatch:
+    inputs:
+      device_ref:
+        description: "Device repo ref (default v1.1.1)"
+        type: string
+        default: "v1.1.1"
+      os:
+        description: "UniXNU OS profile"
+        type: string
+        default: "macos-27"
+
+permissions:
+  contents: read
+
+jobs:
+  userdata:
+    runs-on: macos-26-xlarge
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_ENV_HINTS: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.device_ref }}
+          path: device
+          submodules: recursive
+
+      - name: Resolve pinned UniXNU commit
+        id: pins
+        run: |
+          python3 - device/configs/companion-pins.toml <<'PY' >> "$GITHUB_OUTPUT"
+          import re, sys
+          from pathlib import Path
+          text = Path(sys.argv[1]).read_text(encoding='utf-8')
+          m = re.search(r'\[companion\.unixnu\][^\[]*?commit\s*=\s*"([0-9a-fA-F]{40})"', text, re.S)
+          if not m:
+              raise SystemExit("Missing companion.unixnu commit")
+          print(f"unixnu_ref={m.group(1)}")
+          PY
+
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ steps.pins.outputs.unixnu_ref }}
+          path: UniXNU
+          submodules: recursive
+
+      - name: Select Xcode & install tools
+        run: |
+          XCODE_DEV=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1)/Contents/Developer
+          [ -d "$XCODE_DEV" ] || XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          brew install zstd mtools openssl@3 blacktop/tap/ipsw
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Build userdata-root.img
+        env:
+          UNIXNU_DEVICE: ${{ github.workspace }}/device
+        run: |
+          cd UniXNU
+          ./unixnu defconfig sheng_macos_defconfig --os "${{ inputs.os }}"
+          ./unixnu build userdata --os "${{ inputs.os }}"
+          rm -rf out/ipsw
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Compress and split userdata-root.img
+        run: |
+          mkdir -p dist
+          IMG=$(find UniXNU/out/sheng -name 'userdata-root.img' | head -n 1)
+          [ -f "$IMG" ] || { echo "userdata-root.img not found" >&2; exit 1; }
+          ls -lh "$IMG"
+          shasum -a 256 "$IMG" | awk '{print $1 "  userdata-root.img"}' > dist/SHA256SUMS.txt
+          zstd -T0 -3 --rm "$IMG" -o dist/userdata-root.img.zst
+          split -b 1900m dist/userdata-root.img.zst dist/userdata-root.img.zst.part-
+          rm -f dist/userdata-root.img.zst
+          (cd dist && shasum -a 256 userdata-root.img.zst.part-* >> SHA256SUMS.txt)
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: userdata-root-sha256
+          path: dist/SHA256SUMS.txt
+          retention-days: 1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: userdata-root-part-aa
+          path: dist/userdata-root.img.zst.part-aa
+          compression-level: 0
+          if-no-files-found: ignore
+          retention-days: 1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: userdata-root-part-ab
+          path: dist/userdata-root.img.zst.part-ab
+          compression-level: 0
+          if-no-files-found: ignore
+          retention-days: 1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: userdata-root-part-ac
+          path: dist/userdata-root.img.zst.part-ac
+          compression-level: 0
+          if-no-files-found: ignore
+          retention-days: 1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: userdata-root-part-ad
+          path: dist/userdata-root.img.zst.part-ad
+          compression-level: 0
+          if-no-files-found: ignore
+          retention-days: 1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: userdata-root-part-ae
+          path: dist/userdata-root.img.zst.part-ae
+          compression-level: 0
+          if-no-files-found: ignore
+          retention-days: 1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: userdata-root-part-af
+          path: dist/userdata-root.img.zst.part-af
+          compression-level: 0
+          if-no-files-found: ignore
+          retention-days: 1
