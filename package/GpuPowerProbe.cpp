@@ -2072,6 +2072,7 @@ void publishMetal() {
     IOService *gpuNode = new IOService;
     if (gpuNode && gpuNode->init()) {
         gpuNode->setName("sgx");
+        gpuNode->setProperty("device_type", "sgx");
         if (gpuNode->attach(attachParent)) attachParent = gpuNode;
     }
     const bool gpuNodeUp = attachParent == gpuNode;
