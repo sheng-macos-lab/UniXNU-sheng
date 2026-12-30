@@ -55,6 +55,8 @@
 extern "C" {
 char native_cpufreq_row[120];
 volatile uint32_t native_cpufreq_stage;
+// V5 Patch 1: interactive animation/scroll boost hold window in ms (kern.unixnu_boost_hold_ms, 50..1000, default 500).
+volatile uint32_t native_boost_hold_ms = 500u;
 // Mode 4, per domain over the last 10 s: level changes, mean MHz, mean busy % of the busiest CPU
 volatile uint32_t native_cpufreq_gov[9];
 // Mode 4: touch boosts started since boot
@@ -77,6 +79,8 @@ extern volatile uint32_t native_adreno_method_stats[22][4] __attribute__((weak_i
 uint32_t native_adreno_submit_count(void) __attribute__((weak_import));
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 extern volatile int32_t native_keyboard_hid_stats[6] __attribute__((weak_import));
+extern volatile uint32_t native_pen_thp_diag[8] __attribute__((weak_import));
+extern void sheng_bg_cage_start(void) __attribute__((weak_import));
 extern volatile uint32_t native_thermal_info[9] __attribute__((weak_import));
 extern volatile uint32_t native_thermal_over[3] __attribute__((weak_import));
 extern volatile int32_t native_thermal_now[8] __attribute__((weak_import));
@@ -923,6 +927,7 @@ void governorThread(void *, wait_result_t) {
     // pointer/mouse/scroll HID input reports (native_keyboard_hid_stats[1] from KeyboardCover.cpp).
     auto hidActivity = [&]() -> uint32_t {
         uint32_t count = &native_hid_input_events ? native_hid_input_events[6] : 0;
+        if (&native_pen_thp_diag) count += native_pen_thp_diag[1];
         if (gHidBoost) {
             if (&native_hid_input_events) count += native_hid_input_events[4] + native_hid_input_events[5];
             if (&native_keyboard_hid_stats) count += static_cast<uint32_t>(native_keyboard_hid_stats[1]);
@@ -1032,9 +1037,20 @@ void governorThread(void *, wait_result_t) {
         if (&sheng_sched_low_power)
             __atomic_store_n(&sheng_sched_low_power, policy.sched_low_power ? 1u : 0u, __ATOMIC_RELEASE);
         const uint32_t nowHid = hidActivity();
+        const bool highPerfUnthrottled = (powerMode == SHENG_PM_HIGH_POWER && !panelOff && liveThermLevel == 0u);
+        uint64_t highPerfHoldAbs = 0;
+        if (highPerfUnthrottled) {
+            uint32_t holdMs = __atomic_load_n(&native_boost_hold_ms, __ATOMIC_RELAXED);
+            if (holdMs < 50u) holdMs = 50u;
+            if (holdMs > 1000u) holdMs = 1000u;
+            nanoseconds_to_absolutetime((uint64_t)holdMs * 1000000ull, &highPerfHoldAbs);
+        }
         if (nowHid != hidCount) {
             hidCount = nowHid;
-            const uint64_t hidSpan = policy.hid_boost_mode == SHENG_CPUFREQ_HID_FULL ? boostAbs : gentleBoostAbs;
+            uint64_t hidSpan = policy.hid_boost_mode == SHENG_CPUFREQ_HID_FULL ? boostAbs : gentleBoostAbs;
+            if (highPerfUnthrottled && policy.hid_boost_mode == SHENG_CPUFREQ_HID_FULL && highPerfHoldAbs) {
+                hidSpan = highPerfHoldAbs;
+            }
             if (policy.hid_boost_mode != SHENG_CPUFREQ_HID_NONE && hidSpan) {
                 if (t >= boostEnd) native_cpufreq_boosts = native_cpufreq_boosts + 1;
                 boostEnd = t + hidSpan;
@@ -1048,7 +1064,8 @@ void governorThread(void *, wait_result_t) {
                 submits = now;
                 if (policy.allow_framing && haveSubmit && nowNs >= lastSubmitNs && (nowNs - lastSubmitNs) <= 64000000ull) {
                     if (t >= frameEnd) native_cpufreq_frame[0] = native_cpufreq_frame[0] + 1;
-                    frameEnd = t + frameAbs;
+                    const uint64_t effFrameAbs = (highPerfUnthrottled && highPerfHoldAbs > frameAbs) ? highPerfHoldAbs : frameAbs;
+                    frameEnd = t + effFrameAbs;
                 }
                 lastSubmitNs = nowNs;
                 haveSubmit = true;
@@ -1191,9 +1208,12 @@ void governorThread(void *, wait_result_t) {
             const unsigned effMax = sheng_cpufreq_effective_max_index(l.khz, l.count, d, policy.max_khz[d], effPolicyThermPct, effEFloorKHz);
             const uint32_t curKHz = levelKHz(l, cur[d]);
             const uint32_t stateKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
+            const bool highPerfFastRamp = (powerMode == SHENG_PM_HIGH_POWER && !panelOff && effPressure == 0u && d > 0u);
+            const uint64_t hispeedBusy = highPerfFastRamp ? 500ull : 700ull;
             unsigned want = effMax;
-            if (busy[d] < 700) {
-                const uint64_t need = (uint64_t)curKHz * busy[d] * 150 / 100000;
+            if (busy[d] < hispeedBusy) {
+                const uint64_t marginPct = highPerfFastRamp ? 175ull : 150ull;
+                const uint64_t need = (uint64_t)curKHz * busy[d] * marginPct / 100000;
                 want = 0;
                 while (want < effMax && l.khz[want] < need) ++want;
                 /* R11: modest 1017.6 MHz lift on unclipped GC/Sound bursts (strictly bounded by framing cap below). */
@@ -1257,7 +1277,9 @@ void governorThread(void *, wait_result_t) {
                 boostAdmitted(d, thermNowNs, stateKHz, w.voted >= 0 ? w.votedKHz : 0,
                               &sheng_thermal_boost_snapshot ? &tsnap : nullptr, tsnapHave) &&
                 !d2MultiGoldRailBlock && !((gameKneeActive || antiLmhActive) && d > 0u);
-            const uint64_t boostBusyMin = (!gThermalLegacy && d == 2) ? 750ull : 900ull;
+            const uint64_t boostBusyMin = (!gThermalLegacy && d == 2)
+                ? ((powerMode == SHENG_PM_HIGH_POWER && !panelOff && effPressure == 0u) ? 650ull : 750ull)
+                : 900ull;
             if (boostAllowed && busy[d] >= boostBusyMin)
                 want = l.count;
             // Monotonic active thermal ceiling applied AFTER boostAllowed (verified via fresh snapshot).
@@ -1335,7 +1357,8 @@ void governorThread(void *, wait_result_t) {
                 cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d];
             } else if (want < cur[d]) {
                 downNs[d] += ns;
-                const uint64_t downHoldNs = (!gThermalLegacy && framing && d == 2) ? 160000000ull : 64000000ull;
+                const uint64_t downHoldNs = ((!gThermalLegacy && framing && d == 2) || highPerfFastRamp)
+                    ? 160000000ull : 64000000ull;
                 const bool forceDrop = (cur[d] == l.count && !boostAllowed) ||
                                        thermalUrgent ||
                                        (cur[d] > effMax && !(cur[d] == l.count && boostAllowed));
@@ -1725,4 +1748,5 @@ extern "C" void sheng_cpufreq_probe(void) {
         thread_t thread = nullptr;
         if (kernel_thread_start(governorThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     }
+    if (&sheng_bg_cage_start) sheng_bg_cage_start();
 }

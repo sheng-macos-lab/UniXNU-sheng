@@ -24,6 +24,7 @@
 #include "WcnPower.h"
 #include "BluetoothFirmware.h"
 #include "BluetoothHciTrace.h"
+#include "ShengPenBleHci.h"
 
 extern "C" int armcpu_spi_attach(uint32_t,bool,void(*)(void *),void *,uint32_t *,uint64_t *);
 extern "C" int armcpu_spi_share(uint32_t,void(*)(void *),void *);
@@ -51,6 +52,7 @@ volatile uint32_t native_bluetooth_discovery[18];
 }
 namespace {
 struct bt_hci_trace *hci_trace;
+struct sheng_pen_ble_state gPenBle;
 void traceHci(void *, bool tx, uint8_t type, const uint8_t *data, size_t length) {
     uint64_t ns;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
@@ -175,7 +177,19 @@ size_t rxBytes(void *,const uint8_t *bytes,size_t n) {
     }
     bt.rx_sequence+=n;return qbt_receive(bt.core,bytes,n);
 }
-size_t nativeRx(void *,const uint8_t *bytes,size_t n){return qbt_transport_receive(bytes,(uint32_t)n);}
+size_t nativeRx(void *,const uint8_t *bytes,size_t n) {
+    const uint64_t ts = nowNs(nullptr);
+    sheng_pen_ble_observe_rx(&gPenBle, ts, bytes, n);
+    uint8_t adj[260];
+    size_t adjLen = 0;
+    const int filt = sheng_pen_ble_filter_rx_nocp(&gPenBle, bytes, n, adj, &adjLen);
+    if (filt == 2) return n;
+    if (filt == 1) {
+        const size_t sent = qbt_transport_receive(adj, (uint32_t)adjLen);
+        return sent == adjLen ? n : sent;
+    }
+    return qbt_transport_receive(bytes,(uint32_t)n);
+}
 size_t writeUart(void *,const uint8_t *p,size_t n){return qbt_geni_write(&bt.geni,p,n);}
 bool drained(void *){return bt.gated || qbt_geni_drained(&bt.geni);}
 int flow(void *,bool enabled){qbt_geni_set_flow(&bt.geni,enabled);return 0;}
@@ -527,7 +541,20 @@ void worker(void *,wait_result_t) {
             if(wantCoex!=bt.awdl_coex_applied){bt.awdl_coex_applied=wantCoex;qbt_set_wifi_coex(bt.core,wantCoex!=0);}
             uint8_t tx[2048];size_t room=qbt_transmit_capacity(bt.core);
             if(room>sizeof(tx))room=sizeof(tx);
-            if(room){uint32_t n=qbt_transport_tx_take(tx,(uint32_t)room);if(n && qbt_transmit(bt.core,tx,n))e=-EIO;}
+            if(room){
+                uint32_t n=qbt_transport_tx_take(tx,(uint32_t)room);
+                if(n){
+                    sheng_pen_ble_observe_tx(&gPenBle, tx, n);
+                    if(qbt_transmit(bt.core,tx,n))e=-EIO;
+                }
+            }
+            if (bt.service && qbt_transmit_capacity(bt.core) >= 32u) {
+                uint8_t hpkt[32];
+                const size_t hlen = sheng_pen_ble_build_haptic_tx(&gPenBle, nowNs(nullptr), hpkt);
+                if (hlen > 0 && qbt_transmit(bt.core, hpkt, hlen) != 0) {
+                    sheng_pen_ble_rollback_haptic_tx(&gPenBle);
+                }
+            }
             qbt_step(bt.core);
             struct qbt_info info;qbt_get_info(bt.core,&info);
             if(info.state==3 || bt.geni.state==QBT_GENI_FAILED || (closeAt && nowNs(nullptr)>=closeAt)) {
@@ -563,7 +590,9 @@ void worker(void *,wait_result_t) {
         }
         uint64_t deadline=bt.powered?qbt_deadline(bt.core):UINT64_MAX;
         uint64_t geni=bt.powered && !bt.gated?qbt_geni_deadline(&bt.geni):UINT64_MAX;
+        uint64_t hapDeadline=bt.powered && bt.service?sheng_pen_ble_haptic_deadline(&gPenBle):UINT64_MAX;
         if(geni<deadline)deadline=geni;if(health<deadline)deadline=health;if(closeAt && closeAt<deadline)deadline=closeAt;
+        if(hapDeadline<deadline)deadline=hapDeadline;
         if(!deadline){thread_yield_to_preemption();continue;}
         waitUntil(nullptr,deadline);
     }
@@ -604,6 +633,80 @@ extern "C" size_t sheng_bluetooth_hci_dump(char *out, size_t capacity, uint64_t 
 extern "C" void sheng_bt_set_awdl_coex(int active) {
     __atomic_store_n(&bt.awdl_coex_want, active ? 1u : 0u, __ATOMIC_RELEASE);
     if (__atomic_load_n(&bt.started, __ATOMIC_ACQUIRE)) wake(nullptr);
+}
+extern "C" uint64_t sheng_pen_ble_gesture_pulse_bits(void) {
+    return sheng_pen_ble_pulse_bits(&gPenBle, nowNs(nullptr));
+}
+extern "C" int sheng_pen_ble_request_haptic(uint32_t mode) {
+    if (mode == 0u || mode > 3u) return 0;
+    if (!__atomic_load_n(&bt.started, __ATOMIC_ACQUIRE)) return 0;
+    __atomic_store_n(&gPenBle.haptic_req, mode, __ATOMIC_RELEASE);
+    wake(nullptr);
+    return 0;
+}
+extern "C" size_t sheng_pen_ble_gesture_format(char *out, size_t cap) {
+    if (!out || cap < 32) return 0;
+    sheng_pen_ble_lock(&gPenBle);
+    const uint64_t seq = gPenBle.gesture_seq;
+    const uint64_t sq = gPenBle.squeeze_count;
+    const uint64_t dt = gPenBle.double_tap_count;
+    const uint64_t su = gPenBle.slide_up_count;
+    const uint64_t sd = gPenBle.slide_down_count;
+    sheng_pen_ble_unlock(&gPenBle);
+    const int n = snprintf(out, cap, "seq=%llu squeeze=%llu double_tap=%llu slide_up=%llu slide_down=%llu\n",
+        (unsigned long long)seq, (unsigned long long)sq, (unsigned long long)dt,
+        (unsigned long long)su, (unsigned long long)sd);
+    if (n <= 0) { out[0] = '\0'; return 0; }
+    const size_t len = (size_t)n < cap ? (size_t)n : cap - 1u;
+    out[len] = '\0';
+    return len;
+}
+extern "C" size_t sheng_pen_ble_raw_diag_format(char *out, size_t cap) {
+    if (!out || cap < 64) return 0;
+    struct sheng_pen_ble_raw_frame frames[SHENG_PEN_BLE_RAW_RING];
+    struct sheng_pen_ble_char_info chars[SHENG_PEN_BLE_MAX_CHARS];
+    sheng_pen_ble_lock(&gPenBle);
+    const uint16_t penH = gPenBle.pen_handle;
+    const uint16_t presH = gPenBle.pressure_handle;
+    const uint16_t hapH = gPenBle.haptic_handle;
+    const uint64_t hapTx = gPenBle.haptic_tx_count;
+    const uint64_t total = gPenBle.raw_total;
+    const uint16_t nChars = gPenBle.char_count;
+    memcpy(frames, gPenBle.raw_ring, sizeof(frames));
+    if (nChars) memcpy(chars, gPenBle.chars, nChars * sizeof(chars[0]));
+    sheng_pen_ble_unlock(&gPenBle);
+
+    size_t used = 0;
+    int w = snprintf(out, cap, "pen_h=0x%04x pres_h=0x%04x hap_h=0x%04x hap_tx=%llu raw=%llu chars=%u",
+        (unsigned)penH, (unsigned)presH, (unsigned)hapH, (unsigned long long)hapTx,
+        (unsigned long long)total, (unsigned)nChars);
+    if (w > 0) used = (size_t)w < cap ? (size_t)w : cap - 1u;
+    if (nChars && used + 12 < cap) {
+        w = snprintf(out + used, cap - used, " [");
+        if (w > 0) used += (size_t)w < cap - used ? (size_t)w : cap - used - 1u;
+        for (uint16_t i = 0; i < nChars && used + 24 < cap; ++i) {
+            w = snprintf(out + used, cap - used, "%s%04x/%02x/%04x",
+                i ? " " : "", (unsigned)chars[i].handle, (unsigned)chars[i].props, (unsigned)chars[i].uuid16);
+            if (w > 0) used += (size_t)w < cap - used ? (size_t)w : cap - used - 1u;
+        }
+        if (used + 2 < cap) out[used++] = ']';
+    }
+    const uint64_t count = total < SHENG_PEN_BLE_RAW_RING ? total : SHENG_PEN_BLE_RAW_RING;
+    const uint64_t start = total > count ? total - count : 0;
+    for (uint64_t k = 0; k < count && used + 32 < cap; ++k) {
+        const struct sheng_pen_ble_raw_frame *f = &frames[(start + k) % SHENG_PEN_BLE_RAW_RING];
+        w = snprintf(out + used, cap - used, " | %llums h=%04x l=%u d=",
+            (unsigned long long)f->ms, (unsigned)f->handle, (unsigned)f->len);
+        if (w > 0) used += (size_t)w < cap - used ? (size_t)w : cap - used - 1u;
+        static const char kHex[] = "0123456789abcdef";
+        for (uint8_t j = 0; j < f->len && used + 3 < cap; ++j) {
+            out[used++] = kHex[f->data[j] >> 4];
+            out[used++] = kHex[f->data[j] & 0xf];
+        }
+    }
+    if (used + 1 < cap) out[used++] = '\n';
+    out[used] = '\0';
+    return used;
 }
 struct proc;
 extern "C" {

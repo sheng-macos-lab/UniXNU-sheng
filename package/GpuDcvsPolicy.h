@@ -149,7 +149,7 @@ static inline ShengGpuDcvsConfig sheng_gpu_dcvs_effective_config_ex(
         cfg.display_wake = false;
     } else if (cfg.display_wake_mode == SHENG_GPU_DISPLAY_WAKE_DESKTOP) {
         cfg.display_wake = (!active_gpu_render && thermal_level == 0u &&
-                            power_mode == SHENG_GPU_PM_AUTO && !panel_off);
+                            power_mode != SHENG_GPU_PM_LOW_POWER && !panel_off);
     } else {
         cfg.display_wake = true;
     }

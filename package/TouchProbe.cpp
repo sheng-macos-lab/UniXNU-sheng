@@ -32,6 +32,7 @@ volatile uint32_t native_pen_as_touch = 1;
 volatile uint32_t native_pen_touch_cfg = 80u | (30u << 10) | (50u << 20);
 volatile uint32_t native_pen_tilt_comp = 0u;
 volatile int32_t native_pen_last_tilt[2] = {0, 0};
+volatile uint32_t native_pen_palm_reject = 1u;
 }
 static uint64_t penPressureTime;
 static unsigned penPressure, penButtons;
@@ -1042,6 +1043,7 @@ static void touchThread(void *, wait_result_t) {
         bool penDigitizerActive = false;
         penStroke::StrokeState penStrokeState = {};
         uint64_t lastPenPollNs = 0;
+        uint64_t lastPenActiveNs = 0;
         const auto samplePenBle = [&](uint32_t &outPressure, uint64_t &outTimeNs,
                                       uint32_t &outButtons, bool &outConnected) {
             uint32_t blePressure = 0, bleButtons = 0;
@@ -1438,6 +1440,7 @@ static void touchThread(void *, wait_result_t) {
                         // update on another CPU can be newer than the frame arrival.
                         const uint64_t nowNs = penTicksToNs(mach_absolute_time());
                         lastPenPollNs = nowNs;
+                        lastPenActiveNs = nowNs;
                         const bool wasInRange = penStrokeState.inRange;
                         const auto out = penStrokeState.onFrame(
                             nowNs, point.x, point.y, point.tiltX, point.tiltY, bp, bts, bconn);
@@ -1460,7 +1463,9 @@ static void touchThread(void *, wait_result_t) {
                     if (irqArmed && gTouchIrqEvents == seen) break;
                     continue;
                 }
-                if (penStream && (type == 2 || type == 4)) {
+                const bool deferPenRelease = penStream && (type == 2 || type == 4) &&
+                    (__atomic_load_n(&native_pen_palm_reject, __ATOMIC_RELAXED) != 0u);
+                if (penStream && (type == 2 || type == 4) && !deferPenRelease) {
                     releasePen();
                     penStream = false;
                 }
@@ -1496,6 +1501,49 @@ static void touchThread(void *, wait_result_t) {
                         if (emptyFingerFrames == 3) suppressFingerBurst = false;
                         n = 0;
                     }
+                    // V5 Patch 5: hardware palm rejection during pen hover/contact and 120 ms lift tail.
+                    // Drops broad/multi-blob palm rests while preserving clean 1- or 2-finger scroll touches
+                    // and emitting 0 ms TabletProximity (InRange=0) as soon as a real finger takes over.
+                    const bool palmRejectOn = __atomic_load_n(&native_pen_palm_reject, __ATOMIC_RELAXED) != 0u;
+                    const uint64_t fingerNowNs = penTicksToNs(mach_absolute_time());
+                    const bool inPenPalmWindow = palmRejectOn &&
+                        (penStrokeState.inRange ||
+                         (lastPenActiveNs != 0 && fingerNowNs >= lastPenActiveNs &&
+                          (fingerNowNs - lastPenActiveNs) < 120000000ull));
+                    if (inPenPalmWindow && n > 0) {
+                        if (penStrokeState.tipDown) {
+                            n = 0;
+                        } else {
+                            bool broadMulti = false;
+                            if (n >= 3) {
+                                for (int k = 0; k < n; ++k) {
+                                    if (out[k].area >= 14 || out[k].weight >= 11000) {
+                                        broadMulti = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (broadMulti) {
+                                n = 0;
+                            } else {
+                                int kept = 0;
+                                for (int k = 0; k < n; ++k) {
+                                    if (out[k].area >= 18 || out[k].weight >= 14000) continue;
+                                    if (kept != k) out[kept] = out[k];
+                                    ++kept;
+                                }
+                                n = kept;
+                            }
+                        }
+                    }
+                    if (deferPenRelease) {
+                        const bool penFresh = lastPenActiveNs != 0 && fingerNowNs >= lastPenActiveNs &&
+                            (fingerNowNs - lastPenActiveNs) < 120000000ull;
+                        if (n > 0 || !penFresh) {
+                            releasePen();
+                            penStream = false;
+                        }
+                    }
                 }
 #endif
                 if (s->core->rebuilds[NVT_REBUILD_HEAL] != healed) {
@@ -1521,7 +1569,11 @@ static void touchThread(void *, wait_result_t) {
                 native_touch_frames = native_touch_frames + 1;
                 if (__atomic_load_n(&native_touch_snapshot_request, __ATOMIC_ACQUIRE)) takeDiagSnapshot(*s->core, matrix, type, n);
                 if (n > 0 || gScriptedDown) touch_doze_contact(&doze, mach_absolute_time());
-                if (n > 0 || (n == 0 && !gScriptedDown)) {
+                if (n > 0 || (n == 0 && !gScriptedDown
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                    && !penTouchActive
+#endif
+                )) {
                     native_touch_contacts = static_cast<uint32_t>(n);
                     if (n > 0) {native_touch_last_x = out[0].x; native_touch_last_y = out[0].y;}
                     if (touch_should_publish(n, &hadContacts)) {

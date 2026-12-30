@@ -6,12 +6,16 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
+#include <sys/proc_internal.h>
 #include <sys/vnode.h>
 #include <sys/uio.h>
 #include <sys/dirent.h>
 #include <sys/fcntl.h>
 #include <sys/kauth.h>
 #include <sys/sysctl.h>
+#include <sys/kern_memorystatus.h>
+#include <kern/thread.h>
+#include <kern/policy_internal.h>
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
 
@@ -32,6 +36,11 @@ extern volatile uint32_t native_pen_as_touch __attribute__((weak_import));
 extern volatile uint32_t native_pen_touch_cfg __attribute__((weak_import));
 extern volatile uint32_t native_pen_tilt_comp __attribute__((weak_import));
 extern volatile int32_t native_pen_last_tilt[2] __attribute__((weak_import));
+extern volatile uint32_t native_pen_palm_reject __attribute__((weak_import));
+extern uint64_t sheng_pen_ble_gesture_pulse_bits(void) __attribute__((weak_import));
+extern int sheng_pen_ble_request_haptic(uint32_t mode) __attribute__((weak_import));
+extern size_t sheng_pen_ble_gesture_format(char *out, size_t cap) __attribute__((weak_import));
+extern size_t sheng_pen_ble_raw_diag_format(char *out, size_t cap) __attribute__((weak_import));
 static int unixnu_pen_as_touch SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   unsigned enabled = 0;
@@ -124,11 +133,85 @@ static int unixnu_pen_ble_state SYSCTL_HANDLER_ARGS {
   if (!PE_parse_boot_argn("touch-pen", &enabled, sizeof enabled) || enabled != 1) return ENOTSUP;
   uint64_t state[6] = {1, 0, 0, 0, 0, 0};
   if (&native_hid_pen_ble_telemetry) native_hid_pen_ble_telemetry(state);
+  if (&sheng_pen_ble_gesture_pulse_bits) state[3] |= sheng_pen_ble_gesture_pulse_bits();
   return SYSCTL_OUT(req, state, sizeof state);
 }
 static const char d_pen_ble[] BDE_DC = "Read-only Focus Pen kernel BLE pressure and barrel telemetry";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_ble_state, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
             NULL, 0, unixnu_pen_ble_state, "S", d_pen_ble);
+
+static int unixnu_pen_ble_raw_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  unsigned enabled = 0;
+  if (!PE_parse_boot_argn("touch-pen", &enabled, sizeof enabled) || enabled != 1) return ENOTSUP;
+  char text[1024];
+  size_t len = 0;
+  if (&sheng_pen_ble_raw_diag_format) {
+    len = sheng_pen_ble_raw_diag_format(text, sizeof text);
+  }
+  if (!len) {
+    static const char kEmpty[] BDE_DC = "pen_h=0x0000 pres_h=0x0000 hap_h=0x0000 hap_tx=0 raw=0 chars=0\n";
+    strlcpy(text, kEmpty, sizeof text);
+    len = strlen(text);
+  }
+  return SYSCTL_OUT(req, text, len + 1u);
+}
+static const char d_pen_ble_raw[] BDE_DC = "Read-only Focus Pen BLE GATT characteristics and last 4 non-pressure notifications";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_ble_raw_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_pen_ble_raw_diag, "A", d_pen_ble_raw);
+
+static int unixnu_pen_gesture SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  unsigned enabled = 0;
+  if (!PE_parse_boot_argn("touch-pen", &enabled, sizeof enabled) || enabled != 1) return ENOTSUP;
+  char text[128];
+  size_t len = 0;
+  if (&sheng_pen_ble_gesture_format) {
+    len = sheng_pen_ble_gesture_format(text, sizeof text);
+  }
+  if (!len) {
+    static const char kZero[] BDE_DC = "seq=0 squeeze=0 double_tap=0 slide_up=0 slide_down=0\n";
+    strlcpy(text, kZero, sizeof text);
+    len = strlen(text);
+  }
+  return SYSCTL_OUT(req, text, len + 1u);
+}
+static const char d_pen_gesture[] BDE_DC = "Read-only Focus Pen Pro gesture counters (squeeze, double_tap, slide_up, slide_down)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_gesture, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_pen_gesture, "A", d_pen_gesture);
+
+static int unixnu_pen_haptic SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  unsigned enabled = 0;
+  if (!PE_parse_boot_argn("touch-pen", &enabled, sizeof enabled) || enabled != 1) return ENOTSUP;
+  int value = 0;
+  const int result = sysctl_handle_int(oidp, &value, 0, req);
+  if (result || !req->newptr) return result;
+  if (value < 0 || value > 3) return EINVAL;
+  if (value > 0 && &sheng_pen_ble_request_haptic) {
+    (void)sheng_pen_ble_request_haptic((uint32_t)value);
+  }
+  return 0;
+}
+static const char d_pen_haptic[] BDE_DC = "Focus Pen Pro async BLE haptic feedback (0=noop, 1=single, 2=double, 3=test)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_haptic, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_pen_haptic, "I", d_pen_haptic);
+
+static int unixnu_pen_palm_reject SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  unsigned enabled = 0;
+  if (!PE_parse_boot_argn("touch-pen", &enabled, sizeof enabled) || enabled != 1) return ENOTSUP;
+  if (!&native_pen_palm_reject) return ENOENT;
+  int value = (int)__atomic_load_n(&native_pen_palm_reject, __ATOMIC_ACQUIRE);
+  const int result = sysctl_handle_int(oidp, &value, 0, req);
+  if (result || !req->newptr) return result;
+  if (value != 0 && value != 1) return EINVAL;
+  __atomic_store_n(&native_pen_palm_reject, (uint32_t)value, __ATOMIC_RELEASE);
+  return 0;
+}
+static const char d_pen_palm_reject[] BDE_DC = "Focus Pen hardware palm rejection during hover/contact and 120ms tail (0=off, 1=on)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_palm_reject, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_pen_palm_reject, "I", d_pen_palm_reject);
 
 static int unixnu_pen_input SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
@@ -924,6 +1007,210 @@ static int unixnu_gpu_min_level SYSCTL_HANDLER_ARGS {
 static const char d_gpu_min_level[] BDE_DC = "Minimum Adreno GPU DCVS level while display is active (0=default, 1..8, bounded by thermal cap)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_gpu_min_level, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
             NULL, 0, unixnu_gpu_min_level, "I", d_gpu_min_level);
+
+extern volatile uint32_t native_boost_hold_ms __attribute__((weak_import));
+static int unixnu_boost_hold_ms SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&native_boost_hold_ms) return ENOTSUP;
+  int value = (int)__atomic_load_n(&native_boost_hold_ms, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 50 || value > 1000) return EINVAL;
+  __atomic_store_n(&native_boost_hold_ms, (uint32_t)value, __ATOMIC_RELEASE);
+  return 0;
+}
+static const char d_boost_hold_ms[] BDE_DC = "High-performance CPU/GPU animation boost hold window in ms (50..1000, default 500)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_boost_hold_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_boost_hold_ms, "I", d_boost_hold_ms);
+
+/* V5 Patch 2: Kernel-level background daemon cage (no SIGKILL / zero launchd respawn storms). */
+extern volatile uint32_t sheng_bg_cage_strict __attribute__((weak_import));
+static volatile uint32_t g_bg_cage_mode = 1u;
+static volatile uint32_t g_bg_cage_started = 0u;
+static volatile uint32_t g_bg_cage_lock = 0u;
+static uint64_t g_bg_cage_hits = 0u;
+static uint32_t g_bg_cage_active_procs = 0u;
+static char g_bg_cage_last_name[32] = "none";
+
+#define BG_CAGE_TRACK_MAX 32
+struct bg_cage_entry {
+  int pid;
+  uint8_t mode_applied;
+  uint8_t seen;
+};
+static struct bg_cage_entry g_bg_cage_entries[BG_CAGE_TRACK_MAX];
+
+static bool bg_cage_is_whitelisted(int pid, const char *name) {
+  if (pid <= 1 || !name || !name[0]) return true;
+  if (!strncmp(name, "com.apple.WebKit", 16) || !strncmp(name, "WebKit", 6)) return true;
+  static const char kWhitelist[][24] BDE_DC = {
+    "kernel_task", "launchd", "WindowServer", "Finder", "Dock",
+    "Safari", "ShengBoard", "PenModeAuto", "loginwindow",
+    "bluetoothd", "sshd", "Terminal",
+  };
+  for (size_t i = 0; i < sizeof(kWhitelist) / sizeof(kWhitelist[0]); ++i) {
+    if (!strcmp(name, kWhitelist[i])) return true;
+  }
+  return false;
+}
+
+static bool bg_cage_is_target(const char *name) {
+  if (!name || !name[0]) return false;
+  static const char kTargets[][24] BDE_DC = {
+    "mediaanalysisd", "photoanalysisd", "Siri AI", "hybridsearchd",
+    "StocksKitService", "intelligenceplatformd", "ReportMemoryException",
+    "mds_stores", "analyticsd", "triald", "duetexpertd",
+  };
+  for (size_t i = 0; i < sizeof(kTargets) / sizeof(kTargets[0]); ++i) {
+    if (!strcmp(name, kTargets[i])) return true;
+  }
+  return false;
+}
+
+struct bg_cage_scan_ctx {
+  uint32_t mode;
+  uint32_t matched_now;
+  uint64_t new_hits;
+  char last_hit[32];
+};
+
+static int bg_cage_proc_callout(proc_t p, void *arg) {
+  struct bg_cage_scan_ctx *ctx = (struct bg_cage_scan_ctx *)arg;
+  const int pid = proc_pid(p);
+  const char *name = proc_best_name(p);
+  if (bg_cage_is_whitelisted(pid, name)) return PROC_RETURNED;
+  if (!bg_cage_is_target(name)) return PROC_RETURNED;
+  task_t task = proc_task(p);
+  if (!task) return PROC_RETURNED;
+
+  /* Never cage foreground interactive applications. */
+  const int role = proc_get_task_policy(task, TASK_POLICY_ATTRIBUTE, TASK_POLICY_ROLE);
+  if (role == TASK_FOREGROUND_APPLICATION) return PROC_RETURNED;
+
+  int slot = -1;
+  int empty = -1;
+  for (int i = 0; i < BG_CAGE_TRACK_MAX; ++i) {
+    if (g_bg_cage_entries[i].pid == pid) { slot = i; break; }
+    if (empty < 0 && g_bg_cage_entries[i].pid == 0) empty = i;
+  }
+
+  if (ctx->mode == 0u) {
+    if (slot >= 0 && g_bg_cage_entries[slot].mode_applied != 0u) {
+      proc_set_task_policy(task, TASK_POLICY_INTERNAL, TASK_POLICY_DARWIN_BG, TASK_POLICY_DISABLE);
+      g_bg_cage_entries[slot].mode_applied = 0u;
+    }
+    return PROC_RETURNED;
+  }
+
+  ctx->matched_now++;
+  const int cur_bg = proc_get_task_policy(task, TASK_POLICY_INTERNAL, TASK_POLICY_DARWIN_BG);
+  const bool need_apply = (slot < 0) || (g_bg_cage_entries[slot].mode_applied != (uint8_t)ctx->mode) || (cur_bg == 0);
+  if (need_apply) {
+    proc_set_task_policy(task, TASK_POLICY_INTERNAL, TASK_POLICY_DARWIN_BG, TASK_POLICY_ENABLE);
+#if CONFIG_MEMORYSTATUS
+    if (ctx->mode >= 2u) {
+      (void)memorystatus_set_priority(p, JETSAM_PRIORITY_IDLE, 0, MEMSTAT_PRIORITY_OPTIONS_NONE);
+    }
+#endif
+    ctx->new_hits++;
+    strlcpy(ctx->last_hit, name, sizeof(ctx->last_hit));
+  }
+  const int idx = slot >= 0 ? slot : empty;
+  if (idx >= 0) {
+    g_bg_cage_entries[idx].pid = pid;
+    g_bg_cage_entries[idx].mode_applied = (uint8_t)ctx->mode;
+    g_bg_cage_entries[idx].seen = 1u;
+  }
+  return PROC_RETURNED;
+}
+
+static void bg_cage_run_pass(void) {
+  const uint32_t mode = __atomic_load_n(&g_bg_cage_mode, __ATOMIC_ACQUIRE);
+  if (&sheng_bg_cage_strict) {
+    __atomic_store_n(&sheng_bg_cage_strict, mode >= 2u ? 1u : 0u, __ATOMIC_RELEASE);
+  }
+  for (int i = 0; i < BG_CAGE_TRACK_MAX; ++i) g_bg_cage_entries[i].seen = 0u;
+  struct bg_cage_scan_ctx ctx;
+  memset(&ctx, 0, sizeof(ctx));
+  ctx.mode = mode;
+  proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, bg_cage_proc_callout, &ctx, NULL, NULL);
+  for (int i = 0; i < BG_CAGE_TRACK_MAX; ++i) {
+    if (!g_bg_cage_entries[i].seen) {
+      g_bg_cage_entries[i].pid = 0;
+      g_bg_cage_entries[i].mode_applied = 0u;
+    }
+  }
+  while (__atomic_exchange_n(&g_bg_cage_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {}
+  g_bg_cage_hits += ctx.new_hits;
+  g_bg_cage_active_procs = (mode == 0u) ? 0u : ctx.matched_now;
+  if (ctx.last_hit[0]) strlcpy(g_bg_cage_last_name, ctx.last_hit, sizeof(g_bg_cage_last_name));
+  __atomic_store_n(&g_bg_cage_lock, 0u, __ATOMIC_RELEASE);
+}
+
+static void bg_cage_worker(void *arg, wait_result_t wres) {
+#pragma unused(arg, wres)
+  thread_set_thread_name(current_thread(), "sheng-bg-cage");
+  IOSleep(4000);
+  for (;;) {
+    bg_cage_run_pass();
+    IOSleep(2000);
+  }
+}
+
+void sheng_bg_cage_start(void);
+void sheng_bg_cage_start(void) {
+  if (__atomic_exchange_n(&g_bg_cage_started, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+  thread_t th = THREAD_NULL;
+  if (kernel_thread_start(bg_cage_worker, NULL, &th) == KERN_SUCCESS && th != THREAD_NULL) {
+    thread_deallocate(th);
+  } else {
+    __atomic_store_n(&g_bg_cage_started, 0u, __ATOMIC_RELEASE);
+  }
+}
+
+static int unixnu_bg_cage SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  sheng_bg_cage_start();
+  int value = (int)__atomic_load_n(&g_bg_cage_mode, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0 || value > 2) return EINVAL;
+  __atomic_store_n(&g_bg_cage_mode, (uint32_t)value, __ATOMIC_RELEASE);
+  if (&sheng_bg_cage_strict) {
+    __atomic_store_n(&sheng_bg_cage_strict, value >= 2 ? 1u : 0u, __ATOMIC_RELEASE);
+  }
+  return 0;
+}
+static const char d_bg_cage[] BDE_DC = "Kernel background daemon cage without SIGKILL (0=off, 1=DarwinBG, 2=DarwinBG+E-Core+IdleJetsam)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_bg_cage, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_bg_cage, "I", d_bg_cage);
+
+static int unixnu_bg_cage_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  sheng_bg_cage_start();
+  const int mode = (int)__atomic_load_n(&g_bg_cage_mode, __ATOMIC_ACQUIRE);
+  uint64_t hits = 0;
+  uint32_t active = 0;
+  char last[32];
+  while (__atomic_exchange_n(&g_bg_cage_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {}
+  hits = g_bg_cage_hits;
+  active = g_bg_cage_active_procs;
+  strlcpy(last, g_bg_cage_last_name, sizeof(last));
+  __atomic_store_n(&g_bg_cage_lock, 0u, __ATOMIC_RELEASE);
+  char text[128];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+  static const char f_cage[] BDE_DC = "mode=%d hits=%llu caged_procs=%u last=%s\n";
+  const int len = snprintf(text, sizeof text, f_cage, mode, (unsigned long long)hits, (unsigned)active, last);
+#pragma clang diagnostic pop
+  if (len <= 0) return EIO;
+  const size_t outLen = (size_t)len < sizeof text ? (size_t)len : sizeof text - 1u;
+  text[outLen] = '\0';
+  return SYSCTL_OUT(req, text, outLen + 1u);
+}
+static const char d_bg_cage_diag[] BDE_DC = "Read-only kernel background daemon cage telemetry";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_bg_cage_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_bg_cage_diag, "A", d_bg_cage_diag);
 
 static int unixnu_sleep_psci SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)

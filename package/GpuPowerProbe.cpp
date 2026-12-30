@@ -2773,6 +2773,8 @@ volatile uint32_t native_gpu_dcvs_min_level = 0;
 volatile uint32_t sheng_gpu_busy_pm;
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 extern volatile int32_t native_keyboard_hid_stats[6] __attribute__((weak_import));
+extern volatile uint32_t native_pen_thp_diag[8] __attribute__((weak_import));
+extern volatile uint32_t native_boost_hold_ms __attribute__((weak_import));
 extern volatile uint32_t native_adreno_method_stats[22][4] __attribute__((weak_import));
 uint32_t native_adreno_submit_count(void) __attribute__((weak_import));
 bool sheng_sched_has_active_gpu_render(void) __attribute__((weak_import));
@@ -2940,10 +2942,12 @@ void gpuDcvsThread(void *, wait_result_t) {
     nanoseconds_to_absolutetime(50000000ull, &wakeAbs);
     static const char kArgHidBoost[] GP_RO_CONST = "gpu-dcvs-hid-boost";
     const bool hidBoost = bootArg(kArgHidBoost, 0) != 0;
-    // Mirror CpuFreqProbe.cpp hidActivity(): touchscreen reports ([6]) and keyboard/touchpad
-    // reports (native_keyboard_hid_stats[1]), plus button HID events ([4], [5]) when gpu-dcvs-hid-boost=1.
+    // Mirror CpuFreqProbe.cpp hidActivity(): touchscreen reports ([6]), Focus Pen reports
+    // (native_pen_thp_diag[1]), and keyboard/touchpad reports (native_keyboard_hid_stats[1]),
+    // plus button HID events ([4], [5]) when gpu-dcvs-hid-boost=1.
     auto hidActivity = [&]() -> uint32_t {
         uint32_t count = &native_hid_input_events ? native_hid_input_events[6] : 0u;
+        if (&native_pen_thp_diag) count += native_pen_thp_diag[1];
         if (&native_keyboard_hid_stats) count += static_cast<uint32_t>(native_keyboard_hid_stats[1]);
         if (hidBoost && &native_hid_input_events) {
             count += native_hid_input_events[4] + native_hid_input_events[5];
@@ -3061,6 +3065,18 @@ void gpuDcvsThread(void *, wait_result_t) {
                 if (cfg.active_floor < clampedMin) cfg.active_floor = clampedMin;
             }
         }
+        const bool highPerfUnthrottled = (powerMode == SHENG_GPU_PM_HIGH_POWER && !panelOff && thermLevel == 0u);
+        uint64_t effBoostAbs = boostAbs;
+        if (highPerfUnthrottled) {
+            uint32_t holdMs = (&native_boost_hold_ms) ? __atomic_load_n(&native_boost_hold_ms, __ATOMIC_RELAXED) : 500u;
+            if (holdMs < 50u) holdMs = 50u;
+            if (holdMs > 1000u) holdMs = 1000u;
+            const uint64_t holdNs = (uint64_t)holdMs * 1000000ull;
+            uint64_t holdAbs = 0;
+            nanoseconds_to_absolutetime(holdNs, &holdAbs);
+            if (holdAbs > effBoostAbs) effBoostAbs = holdAbs;
+            if (cfg.idle_ns < holdNs) cfg.idle_ns = holdNs;
+        }
         gDcvsDisplayWake = cfg.display_wake;
         if (active) {
             idleSince = t;
@@ -3075,9 +3091,9 @@ void gpuDcvsThread(void *, wait_result_t) {
         const uint32_t nowHid = hidActivity();
         if (nowHid != hidCount) {
             hidCount = nowHid;
-            if (boostAbs && cfg.allow_boost) {
+            if (effBoostAbs && cfg.allow_boost) {
                 if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
-                touchEnd = t + boostAbs;
+                touchEnd = t + effBoostAbs;
             }
         }
         uint64_t quietNs = 0;
