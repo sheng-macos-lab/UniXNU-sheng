@@ -26,7 +26,13 @@
 
 extern "C" bool native_hid_pen_report(int, int, unsigned, unsigned, int, int);
 extern "C" bool native_hid_pen_ble_sample(uint32_t *, uint64_t *, uint32_t *) __attribute__((weak_import));
-extern "C" { volatile uint32_t native_pen_thp_diag[8]; volatile uint32_t native_pen_as_touch = 1; }
+extern "C" {
+volatile uint32_t native_pen_thp_diag[8];
+volatile uint32_t native_pen_as_touch = 1;
+volatile uint32_t native_pen_touch_cfg = 80u | (30u << 10) | (50u << 20);
+volatile uint32_t native_pen_tilt_comp = 0u;
+volatile int32_t native_pen_last_tilt[2] = {0, 0};
+}
 static uint64_t penPressureTime;
 static unsigned penPressure, penButtons;
 
@@ -1032,6 +1038,7 @@ static void touchThread(void *, wait_result_t) {
         }
         bool penStream = false;
         bool penTouchActive = false;
+        bool penTouchDown = false;
         bool penDigitizerActive = false;
         penStroke::StrokeState penStrokeState = {};
         uint64_t lastPenPollNs = 0;
@@ -1061,34 +1068,90 @@ static void touchThread(void *, wait_result_t) {
                 root->requestUserActive(root, "sheng touch");
             }
         };
-        const auto emitPenOutput = [&](const penStroke::Output &out, uint32_t buttons, bool wasInRange) {
+        const auto emitPenOutput = [&](const penStroke::Output &out, uint32_t buttons, bool wasInRange,
+                                       uint64_t nowNs, uint32_t blePressure, uint64_t bleTsNs, bool bleConnected) {
+            int cx = out.x, cy = out.y;
+            if (out.action == penStroke::Action::Emit) {
+                const uint32_t tc = __atomic_load_n(&native_pen_tilt_comp, __ATOMIC_RELAXED);
+                if (tc != 0u) {
+                    const int kx = static_cast<int8_t>(tc & 0xffu);
+                    const int ky = static_cast<int8_t>((tc >> 8) & 0xffu);
+                    const int ox = static_cast<int8_t>((tc >> 16) & 0xffu);
+                    const int oy = static_cast<int8_t>((tc >> 24) & 0xffu);
+                    cx += out.tx * kx + ox * 10;
+                    cy += out.ty * ky + oy * 10;
+                }
+                cx = cx < 0 ? 0 : (cx > shengPen::longMax ? shengPen::longMax : cx);
+                cy = cy < 0 ? 0 : (cy > shengPen::shortMax ? shengPen::shortMax : cy);
+                __atomic_store_n(&native_pen_last_tilt[0], out.tx, __ATOMIC_RELAXED);
+                __atomic_store_n(&native_pen_last_tilt[1], out.ty, __ATOMIC_RELAXED);
+            }
             const bool asTouch = __atomic_load_n(&native_pen_as_touch, __ATOMIC_ACQUIRE) != 0u;
             if (asTouch) {
                 if (penDigitizerActive) {
-                    native_hid_pen_report(out.x, out.y, 0, 0, 0, 0);
+                    native_hid_pen_report(cx, cy, 0, 0, 0, 0);
                     penDigitizerActive = false;
                 }
+                const uint32_t cfg = __atomic_load_n(&native_pen_touch_cfg, __ATOMIC_RELAXED);
+                const unsigned downThresh = cfg & 0x3ffu;
+                const unsigned upThresh = (cfg >> 10) & 0x3ffu;
+                const uint64_t maxAgeNs = static_cast<uint64_t>((cfg >> 20) & 0x3ffu) * 1000000ull;
+                const bool bleAgeOk = bleConnected && bleTsNs && nowNs >= bleTsNs &&
+                    (maxAgeNs == 0ull || (nowNs - bleTsNs) < maxAgeNs);
+
                 if (out.action == penStroke::Action::Emit && out.tipDown) {
-                    const int px = out.x < 0 ? 0 : (out.x > shengPen::longMax ? shengPen::longMax : out.x);
-                    const int py = out.y < 0 ? 0 : (out.y > shengPen::shortMax ? shengPen::shortMax : out.y);
-                    nvt_contact penFinger = {};
-                    penFinger.tracking_id = 1;
-                    penFinger.x = px;
-                    // publish() mirrors y (20319 - c.y); out.y is already UI-oriented.
-                    penFinger.y = shengPen::shortMax - py;
-                    penFinger.peak = 100;
-                    penFinger.area = 10;
-                    penFinger.weight = 100;
-                    publish(1, &penFinger);
-                    penTouchActive = true;
-                    native_touch_contacts = 1;
-                    native_pen_thp_diag[1] = native_pen_thp_diag[1] + 1;
-                    native_pen_thp_diag[5] = static_cast<uint32_t>(px);
-                    native_pen_thp_diag[6] = static_cast<uint32_t>(py);
-                    native_pen_thp_diag[7] = static_cast<uint32_t>(out.pressure);
-                    touchTickleUserActivity();
-                } else if (out.action == penStroke::Action::ReleaseRange ||
-                           (out.action == penStroke::Action::Emit && !out.tipDown)) {
+                    const unsigned p = out.pressure;
+                    bool activeNow = false;
+                    if (bleAgeOk) {
+                        if (!penTouchDown) {
+                            activeNow = (downThresh == 0u) ? (p > 0u) : (p >= downThresh);
+                        } else {
+                            activeNow = (upThresh == 0u) ? (p > 0u) : (p >= upThresh);
+                        }
+                    }
+                    native_pen_thp_diag[5] = static_cast<uint32_t>(cx);
+                    native_pen_thp_diag[6] = static_cast<uint32_t>(cy);
+                    if (activeNow) {
+                        nvt_contact penFinger = {};
+                        penFinger.tracking_id = 1;
+                        penFinger.x = cx;
+                        // publish() mirrors y (20319 - c.y); cy is already UI-oriented.
+                        penFinger.y = shengPen::shortMax - cy;
+                        penFinger.peak = 100;
+                        penFinger.area = 10;
+                        penFinger.weight = 100;
+                        publish(1, &penFinger);
+                        penTouchDown = true;
+                        penTouchActive = true;
+                        native_touch_contacts = 1;
+                        native_pen_thp_diag[1] = native_pen_thp_diag[1] + 1;
+                        native_pen_thp_diag[7] = static_cast<uint32_t>(p);
+                        touchTickleUserActivity();
+                    } else {
+                        penTouchDown = false;
+                        if (penTouchActive) {
+                            publish(0, kNoContacts);
+                            penTouchActive = false;
+                            native_touch_contacts = 0;
+                        }
+                        native_pen_thp_diag[7] = 0;
+                    }
+                } else if (out.action == penStroke::Action::None) {
+                    const bool holdOk = penTouchDown && bleAgeOk &&
+                        ((upThresh == 0u) ? (blePressure > 0u) : (blePressure >= upThresh));
+                    if (!holdOk && penTouchActive) {
+                        publish(0, kNoContacts);
+                        penTouchActive = false;
+                        penTouchDown = false;
+                        native_touch_contacts = 0;
+                        native_pen_thp_diag[7] = 0;
+                    }
+                } else {
+                    if (out.action == penStroke::Action::Emit) {
+                        native_pen_thp_diag[5] = static_cast<uint32_t>(cx);
+                        native_pen_thp_diag[6] = static_cast<uint32_t>(cy);
+                    }
+                    penTouchDown = false;
                     if (penTouchActive) {
                         publish(0, kNoContacts);
                         penTouchActive = false;
@@ -1098,23 +1161,26 @@ static void touchThread(void *, wait_result_t) {
                 }
                 return;
             }
-            if (penTouchActive) {
-                publish(0, kNoContacts);
-                penTouchActive = false;
-                native_touch_contacts = 0;
+            if (penTouchActive || penTouchDown) {
+                if (penTouchActive) {
+                    publish(0, kNoContacts);
+                    penTouchActive = false;
+                    native_touch_contacts = 0;
+                }
+                penTouchDown = false;
             }
             if (out.action == penStroke::Action::ReleaseRange) {
-                native_hid_pen_report(out.x, out.y, 0, 0, 0, 0);
+                native_hid_pen_report(cx, cy, 0, 0, 0, 0);
                 penDigitizerActive = false;
                 native_pen_thp_diag[7] = 0;
             } else if (out.action == penStroke::Action::Emit) {
                 const unsigned flags = (out.inRange ? shengPen::inRange : 0u) |
                     (out.tipDown ? shengPen::tip : 0u) | (buttons << 2);
                 native_pen_thp_diag[1] = native_pen_thp_diag[1] + 1;
-                native_pen_thp_diag[5] = static_cast<uint32_t>(out.x);
-                native_pen_thp_diag[6] = static_cast<uint32_t>(out.y);
+                native_pen_thp_diag[5] = static_cast<uint32_t>(cx);
+                native_pen_thp_diag[6] = static_cast<uint32_t>(cy);
                 native_pen_thp_diag[7] = static_cast<uint32_t>(out.pressure);
-                const bool sent = native_hid_pen_report(out.x, out.y, out.pressure, flags, out.tx, out.ty);
+                const bool sent = native_hid_pen_report(cx, cy, out.pressure, flags, out.tx, out.ty);
                 penDigitizerActive = sent;
                 if (sent) touchTickleUserActivity();
                 if (!sent && !wasInRange) penStrokeState.inRange = false;
@@ -1127,6 +1193,7 @@ static void touchThread(void *, wait_result_t) {
                 penTouchActive = false;
                 native_touch_contacts = 0;
             }
+            penTouchDown = false;
             if (out.action == penStroke::Action::ReleaseRange || penDigitizerActive) {
                 native_hid_pen_report(out.x, out.y, 0, 0, 0, 0);
                 penDigitizerActive = false;
@@ -1230,7 +1297,7 @@ static void touchThread(void *, wait_result_t) {
                     const uint64_t afterNs = penTicksToNs(mach_absolute_time());
                     lastPenPollNs = afterNs;
                     const auto out = penStrokeState.onTimeoutTick(afterNs, bp, bts, bconn);
-                    emitPenOutput(out, bb, true);
+                    emitPenOutput(out, bb, true, afterNs, bp, bts, bconn);
                 }
             }
 #endif
@@ -1374,7 +1441,7 @@ static void touchThread(void *, wait_result_t) {
                         const bool wasInRange = penStrokeState.inRange;
                         const auto out = penStrokeState.onFrame(
                             nowNs, point.x, point.y, point.tiltX, point.tiltY, bp, bts, bconn);
-                        emitPenOutput(out, bb, wasInRange);
+                        emitPenOutput(out, bb, wasInRange, nowNs, bp, bts, bconn);
                     } else if (penStrokeState.inRange) {
                         uint32_t bp = 0, bb = 0;
                         uint64_t bts = 0;
@@ -1383,7 +1450,7 @@ static void touchThread(void *, wait_result_t) {
                         const uint64_t nowNs = penTicksToNs(mach_absolute_time());
                         lastPenPollNs = nowNs;
                         const auto out = penStrokeState.onMissedFrame(nowNs, bp, bts, bconn);
-                        emitPenOutput(out, bb, true);
+                        emitPenOutput(out, bb, true, nowNs, bp, bts, bconn);
                     }
                     // This payload contains pen planes. It is never a full finger matrix.
                     if (++framesThisWake == macosTouchFrameBudget) {

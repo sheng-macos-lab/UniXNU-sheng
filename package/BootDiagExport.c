@@ -29,6 +29,9 @@ extern void native_hid_pen_ble_telemetry(uint64_t out[6]) __attribute__((weak_im
 extern void native_hid_pen_ble_last_id(uint32_t *vid, uint32_t *pid) __attribute__((weak_import));
 extern volatile uint32_t native_pen_thp_diag[8] __attribute__((weak_import));
 extern volatile uint32_t native_pen_as_touch __attribute__((weak_import));
+extern volatile uint32_t native_pen_touch_cfg __attribute__((weak_import));
+extern volatile uint32_t native_pen_tilt_comp __attribute__((weak_import));
+extern volatile int32_t native_pen_last_tilt[2] __attribute__((weak_import));
 static int unixnu_pen_as_touch SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   unsigned enabled = 0;
@@ -44,6 +47,62 @@ static int unixnu_pen_as_touch SYSCTL_HANDLER_ARGS {
 static const char d_pen_as_touch[] BDE_DC = "Route Focus Pen contact to native touch screen (1=touch/hand, 0=pressure pen)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_as_touch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
             NULL, 0, unixnu_pen_as_touch, "I", d_pen_as_touch);
+static int unixnu_pen_touch_cfg SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  unsigned enabled = 0;
+  if (!PE_parse_boot_argn("touch-pen", &enabled, sizeof enabled) || enabled != 1) return ENOTSUP;
+  if (!&native_pen_touch_cfg) return ENOENT;
+  int value = (int)__atomic_load_n(&native_pen_touch_cfg, __ATOMIC_ACQUIRE);
+  const int result = sysctl_handle_int(oidp, &value, 0, req);
+  if (result || !req->newptr) return result;
+  const uint32_t u = (uint32_t)value;
+  if ((u & 0xc0000000u) != 0u) return EINVAL;
+  const uint32_t down = u & 0x3ffu;
+  const uint32_t up = (u >> 10) & 0x3ffu;
+  if (up > down) return EINVAL;
+  __atomic_store_n(&native_pen_touch_cfg, u, __ATOMIC_RELEASE);
+  return 0;
+}
+static const char d_pen_touch_cfg[] BDE_DC = "Focus Pen hand-mode thresholds packed as down[9:0] | up[19:10] | max_age_ms[29:20]";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_touch_cfg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_pen_touch_cfg, "I", d_pen_touch_cfg);
+static int unixnu_pen_tilt_comp SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  unsigned enabled = 0;
+  if (!PE_parse_boot_argn("touch-pen", &enabled, sizeof enabled) || enabled != 1) return ENOTSUP;
+  if (!&native_pen_tilt_comp) return ENOENT;
+  int value = (int)__atomic_load_n(&native_pen_tilt_comp, __ATOMIC_ACQUIRE);
+  const int result = sysctl_handle_int(oidp, &value, 0, req);
+  if (result || !req->newptr) return result;
+  __atomic_store_n(&native_pen_tilt_comp, (uint32_t)value, __ATOMIC_RELEASE);
+  return 0;
+}
+static const char d_pen_tilt_comp[] BDE_DC = "Focus Pen signed int8 tilt/offset compensation packed as kx[7:0] | ky[15:8] | ox[23:16] | oy[31:24]";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_tilt_comp, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_pen_tilt_comp, "I", d_pen_tilt_comp);
+static int unixnu_pen_tilt_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  unsigned enabled = 0;
+  if (!PE_parse_boot_argn("touch-pen", &enabled, sizeof enabled) || enabled != 1) return ENOTSUP;
+  const uint32_t x = &native_pen_thp_diag ? __atomic_load_n(&native_pen_thp_diag[5], __ATOMIC_RELAXED) : 0u;
+  const uint32_t y = &native_pen_thp_diag ? __atomic_load_n(&native_pen_thp_diag[6], __ATOMIC_RELAXED) : 0u;
+  const uint32_t p = &native_pen_thp_diag ? __atomic_load_n(&native_pen_thp_diag[7], __ATOMIC_RELAXED) : 0u;
+  const int32_t tx = &native_pen_last_tilt ? __atomic_load_n(&native_pen_last_tilt[0], __ATOMIC_RELAXED) : 0;
+  const int32_t ty = &native_pen_last_tilt ? __atomic_load_n(&native_pen_last_tilt[1], __ATOMIC_RELAXED) : 0;
+  char text[96];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+  static const char f_tilt[] BDE_DC = "x=%u y=%u tx=%d ty=%d p=%u\n";
+  const int len = snprintf(text, sizeof text, f_tilt, (unsigned)x, (unsigned)y, (int)tx, (int)ty, (unsigned)p);
+#pragma clang diagnostic pop
+  if (len <= 0) return EIO;
+  const size_t outLen = (size_t)len < sizeof text ? (size_t)len : sizeof text - 1u;
+  text[outLen] = '\0';
+  return SYSCTL_OUT(req, text, outLen + 1u);
+}
+static const char d_pen_tilt_diag[] BDE_DC = "Read-only Focus Pen last coordinate, tilt angle, and pressure for calibration";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_tilt_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_pen_tilt_diag, "A", d_pen_tilt_diag);
 static int unixnu_pen_motion SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   unsigned enabled = 0;
@@ -850,6 +909,21 @@ static int unixnu_bright_save SYSCTL_HANDLER_ARGS {
 static const char d_bright_save[] BDE_DC = "Bright-screen CPU/DDR/GPU idle saver (0=off, 1=Wave B1)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_bright_save, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_bright_save, "I", d_bright_save);
+
+extern volatile uint32_t native_gpu_dcvs_min_level __attribute__((weak_import));
+static int unixnu_gpu_min_level SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&native_gpu_dcvs_min_level) return ENOTSUP;
+  int value = (int)__atomic_load_n(&native_gpu_dcvs_min_level, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0 || value > 8) return EINVAL;
+  __atomic_store_n(&native_gpu_dcvs_min_level, (uint32_t)value, __ATOMIC_RELEASE);
+  return 0;
+}
+static const char d_gpu_min_level[] BDE_DC = "Minimum Adreno GPU DCVS level while display is active (0=default, 1..8, bounded by thermal cap)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_gpu_min_level, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_gpu_min_level, "I", d_gpu_min_level);
 
 static int unixnu_sleep_psci SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)

@@ -1239,7 +1239,7 @@ void governorThread(void *, wait_result_t) {
                 // so synchronous XPC daemons (cfprefsd/lsd/tccd/runningboardd) do not stall ExtensionKit/UI clicks.
                 // Suppressed during active GPU render (gaming), LPM, panel-off, or thermal pressure.
                 if (gD0HidBoost && boost && policy.hid_boost_mode == SHENG_CPUFREQ_HID_FULL &&
-                    !hasGpuRender && !panelOff && effPressure == 0u && powerMode == SHENG_PM_AUTO) {
+                    !hasGpuRender && !panelOff && effPressure == 0u && powerMode != SHENG_PM_LOW_POWER) {
                     while (want < effMax && (uint64_t)l.khz[want] * 100ull < (uint64_t)l.khz[effMax] * 75ull) ++want;
                 }
             }

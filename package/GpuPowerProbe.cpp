@@ -2768,6 +2768,7 @@ volatile uint32_t native_gpu_dcvs_windows[8];
 // Display-wait early governor wakeup & thermal protection telemetry:
 // [0] display wait hints, [1] early wakes, [2] display-bound boosts, [3] warm thermal-cap windows, [4] cooling windows.
 volatile uint32_t native_gpu_dcvs_extra[5];
+volatile uint32_t native_gpu_dcvs_min_level = 0;
 // Live 3-window (~48 ms) GPU busy share in per mille (0..1000) for CpuFreqProbe workload classification.
 volatile uint32_t sheng_gpu_busy_pm;
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
@@ -2939,13 +2940,13 @@ void gpuDcvsThread(void *, wait_result_t) {
     nanoseconds_to_absolutetime(50000000ull, &wakeAbs);
     static const char kArgHidBoost[] GP_RO_CONST = "gpu-dcvs-hid-boost";
     const bool hidBoost = bootArg(kArgHidBoost, 0) != 0;
-    // Mirror CpuFreqProbe.cpp hidActivity(): touchscreen reports ([6]), plus when gpu-dcvs-hid-boost=1 (off by default):
-    // hardware/home button HID events ([4], [5]; excluding [3] idle tick) and keyboard/touchpad reports (native_keyboard_hid_stats[1]).
+    // Mirror CpuFreqProbe.cpp hidActivity(): touchscreen reports ([6]) and keyboard/touchpad
+    // reports (native_keyboard_hid_stats[1]), plus button HID events ([4], [5]) when gpu-dcvs-hid-boost=1.
     auto hidActivity = [&]() -> uint32_t {
         uint32_t count = &native_hid_input_events ? native_hid_input_events[6] : 0u;
-        if (hidBoost) {
-            if (&native_hid_input_events) count += native_hid_input_events[4] + native_hid_input_events[5];
-            if (&native_keyboard_hid_stats) count += static_cast<uint32_t>(native_keyboard_hid_stats[1]);
+        if (&native_keyboard_hid_stats) count += static_cast<uint32_t>(native_keyboard_hid_stats[1]);
+        if (hidBoost && &native_hid_input_events) {
+            count += native_hid_input_events[4] + native_hid_input_events[5];
         }
         return count;
     };
@@ -3048,6 +3049,18 @@ void gpuDcvsThread(void *, wait_result_t) {
         const bool brightSaveOn = (&sheng_bright_save != nullptr &&
             __atomic_load_n(&sheng_bright_save, __ATOMIC_ACQUIRE) != 0u);
         sheng_gpu_dcvs_apply_bright_save(&cfg, powerMode, panelOff, activeGpuRender, brightSaveOn);
+        // Optional userspace minimum active GPU level (kern.unixnu_gpu_min_level, default 0=off).
+        // Applied to floor/active_floor before sheng_gpu_dcvs_decide() so thermal max_level,
+        // warm_cap, and cooling->thermal_floor (L1) always retain highest priority.
+        if (!panelOff) {
+            const uint32_t minLvl = __atomic_load_n(&native_gpu_dcvs_min_level, __ATOMIC_ACQUIRE);
+            if (minLvl > 0u) {
+                const unsigned topCap = (cfg.max_level >= 1u && cfg.max_level <= kGpuTop) ? cfg.max_level : kGpuTop;
+                const unsigned clampedMin = minLvl > topCap ? topCap : minLvl;
+                if (cfg.floor < clampedMin) cfg.floor = clampedMin;
+                if (cfg.active_floor < clampedMin) cfg.active_floor = clampedMin;
+            }
+        }
         gDcvsDisplayWake = cfg.display_wake;
         if (active) {
             idleSince = t;
