@@ -26,7 +26,7 @@
 
 extern "C" bool native_hid_pen_report(int, int, unsigned, unsigned, int, int);
 extern "C" bool native_hid_pen_ble_sample(uint32_t *, uint64_t *, uint32_t *) __attribute__((weak_import));
-extern "C" { volatile uint32_t native_pen_thp_diag[8]; }
+extern "C" { volatile uint32_t native_pen_thp_diag[8]; volatile uint32_t native_pen_as_touch = 1; }
 static uint64_t penPressureTime;
 static unsigned penPressure, penButtons;
 
@@ -1031,6 +1031,8 @@ static void touchThread(void *, wait_result_t) {
             IOLog("[sheng-pen] controller mode=%u rc=%d ack=%u\n", penModel, result, status);
         }
         bool penStream = false;
+        bool penTouchActive = false;
+        bool penDigitizerActive = false;
         penStroke::StrokeState penStrokeState = {};
         uint64_t lastPenPollNs = 0;
         const auto samplePenBle = [&](uint32_t &outPressure, uint64_t &outTimeNs,
@@ -1060,8 +1062,50 @@ static void touchThread(void *, wait_result_t) {
             }
         };
         const auto emitPenOutput = [&](const penStroke::Output &out, uint32_t buttons, bool wasInRange) {
+            const bool asTouch = __atomic_load_n(&native_pen_as_touch, __ATOMIC_ACQUIRE) != 0u;
+            if (asTouch) {
+                if (penDigitizerActive) {
+                    native_hid_pen_report(out.x, out.y, 0, 0, 0, 0);
+                    penDigitizerActive = false;
+                }
+                if (out.action == penStroke::Action::Emit && out.tipDown) {
+                    const int px = out.x < 0 ? 0 : (out.x > shengPen::longMax ? shengPen::longMax : out.x);
+                    const int py = out.y < 0 ? 0 : (out.y > shengPen::shortMax ? shengPen::shortMax : out.y);
+                    nvt_contact penFinger = {};
+                    penFinger.tracking_id = 1;
+                    penFinger.x = px;
+                    // publish() mirrors y (20319 - c.y); out.y is already UI-oriented.
+                    penFinger.y = shengPen::shortMax - py;
+                    penFinger.peak = 100;
+                    penFinger.area = 10;
+                    penFinger.weight = 100;
+                    publish(1, &penFinger);
+                    penTouchActive = true;
+                    native_touch_contacts = 1;
+                    native_pen_thp_diag[1] = native_pen_thp_diag[1] + 1;
+                    native_pen_thp_diag[5] = static_cast<uint32_t>(px);
+                    native_pen_thp_diag[6] = static_cast<uint32_t>(py);
+                    native_pen_thp_diag[7] = static_cast<uint32_t>(out.pressure);
+                    touchTickleUserActivity();
+                } else if (out.action == penStroke::Action::ReleaseRange ||
+                           (out.action == penStroke::Action::Emit && !out.tipDown)) {
+                    if (penTouchActive) {
+                        publish(0, kNoContacts);
+                        penTouchActive = false;
+                        native_touch_contacts = 0;
+                    }
+                    native_pen_thp_diag[7] = 0;
+                }
+                return;
+            }
+            if (penTouchActive) {
+                publish(0, kNoContacts);
+                penTouchActive = false;
+                native_touch_contacts = 0;
+            }
             if (out.action == penStroke::Action::ReleaseRange) {
                 native_hid_pen_report(out.x, out.y, 0, 0, 0, 0);
+                penDigitizerActive = false;
                 native_pen_thp_diag[7] = 0;
             } else if (out.action == penStroke::Action::Emit) {
                 const unsigned flags = (out.inRange ? shengPen::inRange : 0u) |
@@ -1071,14 +1115,21 @@ static void touchThread(void *, wait_result_t) {
                 native_pen_thp_diag[6] = static_cast<uint32_t>(out.y);
                 native_pen_thp_diag[7] = static_cast<uint32_t>(out.pressure);
                 const bool sent = native_hid_pen_report(out.x, out.y, out.pressure, flags, out.tx, out.ty);
+                penDigitizerActive = sent;
                 if (sent) touchTickleUserActivity();
                 if (!sent && !wasInRange) penStrokeState.inRange = false;
             }
         };
         const auto releasePen = [&] {
             const auto out = penStrokeState.releaseRange();
-            if (out.action == penStroke::Action::ReleaseRange) {
+            if (penTouchActive) {
+                publish(0, kNoContacts);
+                penTouchActive = false;
+                native_touch_contacts = 0;
+            }
+            if (out.action == penStroke::Action::ReleaseRange || penDigitizerActive) {
                 native_hid_pen_report(out.x, out.y, 0, 0, 0, 0);
+                penDigitizerActive = false;
                 native_pen_thp_diag[7] = 0;
             }
         };

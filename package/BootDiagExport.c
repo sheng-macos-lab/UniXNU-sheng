@@ -28,6 +28,22 @@ extern void native_hid_pen_keymap_ready(unsigned);
 extern void native_hid_pen_ble_telemetry(uint64_t out[6]) __attribute__((weak_import));
 extern void native_hid_pen_ble_last_id(uint32_t *vid, uint32_t *pid) __attribute__((weak_import));
 extern volatile uint32_t native_pen_thp_diag[8] __attribute__((weak_import));
+extern volatile uint32_t native_pen_as_touch __attribute__((weak_import));
+static int unixnu_pen_as_touch SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  unsigned enabled = 0;
+  if (!PE_parse_boot_argn("touch-pen", &enabled, sizeof enabled) || enabled != 1) return ENOTSUP;
+  if (!&native_pen_as_touch) return ENOENT;
+  int value = (int)__atomic_load_n(&native_pen_as_touch, __ATOMIC_ACQUIRE);
+  const int result = sysctl_handle_int(oidp, &value, 0, req);
+  if (result || !req->newptr) return result;
+  if (value != 0 && value != 1) return EINVAL;
+  __atomic_store_n(&native_pen_as_touch, (uint32_t)value, __ATOMIC_RELEASE);
+  return 0;
+}
+static const char d_pen_as_touch[] BDE_DC = "Route Focus Pen contact to native touch screen (1=touch/hand, 0=pressure pen)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_as_touch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_pen_as_touch, "I", d_pen_as_touch);
 static int unixnu_pen_motion SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   unsigned enabled = 0;
