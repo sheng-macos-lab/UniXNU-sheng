@@ -1,19 +1,19 @@
 --- a/NativeDpuBackend.h
 +++ b/NativeDpuBackend.h
-@@ -28,6 +28,13 @@
- static constexpr uint32_t kFmtNv12Full  = 0x34323066U; // '420f' 8-bit NV12 full range
+@@ -29,6 +29,13 @@
  static constexpr uint32_t kFmtP010Video = 0x78343230U; // 'x420' 10-bit P010 video range
  static constexpr uint32_t kFmtP010Full  = 0x78663230U; // 'xf20' 10-bit P010 full range
-+
+ 
 +// A board built against an older copy of this header omits the optional bit.
 +#define NATIVE_DPU_HAS_CURSOR_POSITION 1
 +#define NATIVE_DPU_HAS_OPAQUE_RGB_BASE 1
 +#define NATIVE_DPU_HAS_WAKE_COUNTERS 1
 +#define NATIVE_DPU_HAS_DEDICATED_CURSOR 1
 +#define NATIVE_DPU_HAS_VIDEO_CPU_STORE 1
-
++
  // Capability bits advertised by a registered DPU backend.
  enum CapBits : uint64_t {
+     kCapMultiLayer     = 1ULL << 0,
 @@ -44,6 +51,20 @@
      kCapDynamicRefresh    = 1ULL << 10,
      kCapVfpDcs            = 1ULL << 11,
@@ -33,7 +33,7 @@
 +    // coherency for updated linear planes. Does not replace producer fences.
 +    kCapVideoCpuStore = 1ULL << 17,
  };
-
+ 
  // Fence query status codes returned by querySurfaceFences.
 @@ -123,7 +144,7 @@
          if (p.element != sample || p.width < w || p.height < h || (p.row & 15ULL) ||
@@ -45,7 +45,7 @@
          end = p.offset + p.size;
      }
 @@ -192,11 +213,30 @@
-
+ 
      bool matches(const FetchLayout &o) const
      {
 +        return matchesLayout(o, kMaxLayers);
@@ -89,25 +89,26 @@
  const NativeDpuBackendOps *native_dpu_active_backend(void) __attribute__((weak_import));
  bool native_dpu_scanout_busy(uint64_t surfaceKey) __attribute__((weak_import));
  void native_dpu_scanout_released(void) __attribute__((weak_import));
--}
 +// Board-only hook. A zero sample cannot confirm a frame on either interface.
 +uint64_t native_dpu_wake_counters(const NativeDpuBackendOps *ops);
-+}
+ }
 --- a/NativeLegacyDisplay.cpp
 +++ b/NativeLegacyDisplay.cpp
-@@ -13,4 +13,5 @@
+@@ -12,6 +12,7 @@
+ #include "NativeSnapshotPin.h"
  #include "NativeTimedPresent.h"
  #include "NativeDpuBackend.h"
 +#include "ShengDpu9Motion.h"
  #include <IOKit/IOLib.h>
  #include <IOKit/IOLocks.h>
+ #include <IOKit/IOMemoryDescriptor.h>
 @@ -169,6 +170,8 @@
  extern "C" { volatile uint32_t native_legacy_frame_lag[8]; }
  /* Wave 3 R3-1 (2-stage PLL-aware latchTimer): [0] coarse_sleeps, [1] fine_polls, [2] coarse_overshoots. */
  extern "C" { volatile uint64_t native_legacy_latch_stats[3]; }
 +extern "C" { volatile uint32_t native_legacy_plane_stats[28]; }
 +extern "C" { volatile uint64_t native_legacy_video_store[8]; }
-
+ 
  static inline uint16_t obs5Crc12(uint64_t top36) {
      uint16_t crc = 0;
 @@ -462,7 +465,7 @@
@@ -259,7 +260,7 @@
          }
          unsigned sfMode=1;PE_parse_boot_argn("gop-surface-fence",&sfMode,sizeof(sfMode));
          gopSurfaceFence=(sfMode!=0);
-@@ -1700,17 +1674,35 @@
+@@ -1700,18 +1674,36 @@
          if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);
      }
      // Multi-layer DPU backend flip: never falls back to linear 2-pipe kVig[2] when count > 1 or non-linear/scaled/sub-rect.
@@ -282,7 +283,7 @@
 +        if(!same && ops->canScanout && anyActive && !ops->canScanout(ops->context,layers,count)) {
              hasBackendLayout=false;
              return false;
-+        }
+         }
 +        const bool fastFlip=same || (reuse && nativeDpuBackendHasV2(ops) && ops->presentWithBackground &&
 +            (ops->capabilities & native_dpu::kCapCursorPosition) &&
 +            (fl.cursorMovedFrom(lastBackendLayout,ml?ml->cursorIndex():1u) ||
@@ -295,9 +296,10 @@
 +                return false;
 +            }
 +            break;
-         }
++        }
          const bool ok=(nativeDpuBackendHasV2(ops) && ops->presentWithBackground)
              ? ops->presentWithBackground(ops->context,layers,count,background,fastFlip,nullptr)
+             : (ops->present && ops->present(ops->context,layers,count,fastFlip,nullptr));
 @@ -1722,6 +1714,13 @@
          shownStride=(count>0 && layers[0].active)?layers[0].stride:0u;
          lastBackendLayout=fl;
@@ -329,6 +331,15 @@
              }
              if(keyCount==0u){*outE1={};fenceFor=nullptr;return true;}
              uint32_t bStatus=0;
+@@ -2343,7 +2343,7 @@
+         memcpy(dstRect,reinterpret_cast<const unsigned char *>(next)+kRequestRect1,sizeof(dstRect));
+         if(!native_legacy_is_full_rect(srcRect,width,height) ||
+            !native_legacy_is_full_rect(dstRect,width,height))return;
+-        const uint64_t sourceStride=native_legacy_surface_stride(surface);
++        const uint64_t sourceStride=nativeSurfaceStride(surface);
+         const uint64_t allocation=native_legacy_surface_allocation(surface);
+         const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
+         if(!memory || !memory->metaCast("IOMemoryDescriptor") ||
 @@ -2422,7 +2422,15 @@
          const uint32_t flush=mdp?mdp[kCtlFlush/4]:0u;
          const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
@@ -511,6 +522,15 @@
                  // Backend present() published armed keys; release preparing reservations now.
                  mlReleaseReservations();
                  {
+@@ -4939,7 +4900,7 @@
+         const bool half=nativeHalf(format,planes);
+         const uint32_t bpp=half?8u:4u;
+         uint64_t length=(uint64_t)width*height*4;
+-        uint64_t sourceStride=native_legacy_surface_stride(surface);
++        uint64_t sourceStride=nativeSurfaceStride(surface);
+         uint64_t allocation=native_legacy_surface_allocation(surface);
+         if(!memory || !memory->metaCast("IOMemoryDescriptor") ||
+            !nativeScanoutFormat(format,planes) ||
 @@ -5468,7 +5429,8 @@
      }
  #endif
@@ -597,3 +617,19 @@
          native_legacy_swap_validation_observed(accepted,reason,request,firstSurface);
          return accepted;
      }
+@@ -5811,13 +5782,13 @@
+                        nativeScanoutFormat(format,planes) &&
+                        memory && memory->metaCast("IOMemoryDescriptor") &&
+                        native_legacy_surface_bounds_bpp(srcRect[0]+srcRect[2],srcRect[1]+srcRect[3],bpp,
+-                           native_legacy_surface_stride(surface),
++                           nativeSurfaceStride(surface),
+                            native_legacy_surface_allocation(surface),memory->getLength())) {
+                         reason=0;accepted=true;
+                         countFormat(nativeHalf(format,planes)?2:format==0x26424741?1:0);
+                     } else {
+                         if(!nativeScanoutFormat(format,planes)) {countFormat(3);native_legacy_formats[4]=format;}
+-                        native_legacy_surface_rejected(surfW,surfH,format,planes,native_legacy_surface_stride(surface),
++                        native_legacy_surface_rejected(surfW,surfH,format,planes,nativeSurfaceStride(surface),
+                             native_legacy_surface_allocation(surface),memory?memory->getLength():0);
+                     }
+                 }

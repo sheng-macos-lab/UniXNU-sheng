@@ -143,7 +143,7 @@
     }
     void publishSingleLayerFallback() {
         publishOneLayer();
-        removeProperty("IOMFBDisableFlip");
+        setProperty("IOMFBDisableFlip",kOSBooleanTrue);
         publishLayerFormats(false,false);
     }
     void publishMultiLayerProperties() {
