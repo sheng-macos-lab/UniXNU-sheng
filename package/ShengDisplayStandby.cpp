@@ -929,7 +929,7 @@ bool standbyWaitAwakeSlow() {
 
 extern "C" void sheng_display_standby_probe(void) {
     if (__atomic_load_n(&gState, __ATOMIC_ACQUIRE) != nullptr) return;
-    unsigned mode = 0, vblankEn = 0, dpLevel = 0;
+    unsigned mode = 2, vblankEn = 0, dpLevel = 0;
     (void)PE_parse_boot_argn("disp-standby", &mode, sizeof mode);
     (void)PE_parse_boot_argn("dpu-vblank", &vblankEn, sizeof vblankEn);
     (void)PE_parse_boot_argn("dp", &dpLevel, sizeof dpLevel);

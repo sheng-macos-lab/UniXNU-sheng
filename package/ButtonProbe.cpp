@@ -248,10 +248,9 @@ void buttonsThread(void *, wait_result_t) {
                     powerKeyWakesDisplay = true;
                     if (IOPMrootDomain *root = IOService::getPMRootDomain()) root->requestUserActive(root, "sheng power key");
                 } else {
-                    bool locked = false;
-                    if (&native_aks_keybag_locked_fast) locked = native_aks_keybag_locked_fast() != 0;
-                    else if (&native_aks_query_keybag_state) native_aks_query_keybag_state(nullptr, &locked, nullptr, nullptr);
-                    if (locked) lockScreenPowerSleep = true;
+                    // V5.1: Direct sleep on power-button release whenever panel is on (both unlocked and lock screen),
+                    // avoiding loginwindow ignoring short presses on macOS 27.3.
+                    lockScreenPowerSleep = true;
                 }
             }
             if (lockScreenPowerSleep || powerKeyWakesDisplay) mask &= ~kReportPower;

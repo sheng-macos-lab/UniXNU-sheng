@@ -1023,16 +1023,16 @@ static const char d_boost_hold_ms[] BDE_DC = "High-performance CPU/GPU animation
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_boost_hold_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
             NULL, 0, unixnu_boost_hold_ms, "I", d_boost_hold_ms);
 
-/* V5 Patch 2: Kernel-level background daemon cage (no SIGKILL / zero launchd respawn storms). */
+/* V5.1 Patch 2: Mac-style kernel background daemon cage (no SIGKILL / zero launchd respawn storms). */
 extern volatile uint32_t sheng_bg_cage_strict __attribute__((weak_import));
-static volatile uint32_t g_bg_cage_mode = 1u;
+static volatile uint32_t g_bg_cage_mode = 2u;
 static volatile uint32_t g_bg_cage_started = 0u;
 static volatile uint32_t g_bg_cage_lock = 0u;
 static uint64_t g_bg_cage_hits = 0u;
 static uint32_t g_bg_cage_active_procs = 0u;
 static char g_bg_cage_last_name[32] = "none";
 
-#define BG_CAGE_TRACK_MAX 32
+#define BG_CAGE_TRACK_MAX 128
 struct bg_cage_entry {
   int pid;
   uint8_t mode_applied;
@@ -1043,10 +1043,12 @@ static struct bg_cage_entry g_bg_cage_entries[BG_CAGE_TRACK_MAX];
 static bool bg_cage_is_whitelisted(int pid, const char *name) {
   if (pid <= 1 || !name || !name[0]) return true;
   if (!strncmp(name, "com.apple.WebKit", 16) || !strncmp(name, "WebKit", 6)) return true;
-  static const char kWhitelist[][24] BDE_DC = {
+  static const char kWhitelist[][28] BDE_DC = {
     "kernel_task", "launchd", "WindowServer", "Finder", "Dock",
     "Safari", "ShengBoard", "PenModeAuto", "loginwindow",
-    "bluetoothd", "sshd", "Terminal",
+    "bluetoothd", "sshd", "Terminal", "Gemini", "wpsoffice",
+    "sheng-biometricd", "biometrickitd", "coreaudiod", "hidd",
+    "SystemUIServer", "ControlCenter", "NotificationCenter", "Spotlight",
   };
   for (size_t i = 0; i < sizeof(kWhitelist) / sizeof(kWhitelist[0]); ++i) {
     if (!strcmp(name, kWhitelist[i])) return true;
@@ -1056,10 +1058,27 @@ static bool bg_cage_is_whitelisted(int pid, const char *name) {
 
 static bool bg_cage_is_target(const char *name) {
   if (!name || !name[0]) return false;
-  static const char kTargets[][24] BDE_DC = {
-    "mediaanalysisd", "photoanalysisd", "Siri AI", "hybridsearchd",
-    "StocksKitService", "intelligenceplatformd", "ReportMemoryException",
-    "mds_stores", "analyticsd", "triald", "duetexpertd",
+  static const char kTargetPrefixes[][24] BDE_DC = {
+    "Siri", "siri", "Intelligence", "intelligence",
+    "corespotlight", "spotlightknowledge", "analytics", "diagnostic",
+    "Biome", "biome", "ContextStore", "contextstore",
+    "CoreDuet", "coreduet", "proactive", "photoanalysis",
+    "mediaanalysis", "knowledgeconstruction", "visualintelligence",
+    "suggestd", "triald", "ReportCrash", "ReportMemory",
+  };
+  for (size_t i = 0; i < sizeof(kTargetPrefixes) / sizeof(kTargetPrefixes[0]); ++i) {
+    const size_t n = strlen(kTargetPrefixes[i]);
+    if (!strncmp(name, kTargetPrefixes[i], n)) return true;
+  }
+  static const char kTargets[][36] BDE_DC = {
+    "duetexpertd", "backgroundtaskmanagementd", "talagentd", "dasd",
+    "mds_stores", "mds", "hybridsearchd", "StocksKitService",
+    "CampoRemoteService", "assistantd", "assistant_cdmd",
+    "reversetemplated", "knowledge-agent", "cloudd", "bird",
+    "itunescloudd", "parsecd", "photolibraryd", "media-indexer",
+    "osanalyticshelper", "wifianalyticsd", "audioanalyticsd",
+    "inputanalyticsd", "memoryanalyticsd", "WallpaperVideoExtension",
+    "managedcorespotlightd",
   };
   for (size_t i = 0; i < sizeof(kTargets) / sizeof(kTargets[0]); ++i) {
     if (!strcmp(name, kTargets[i])) return true;

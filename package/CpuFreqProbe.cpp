@@ -301,7 +301,7 @@ bool gD0HidBoost = true;
 bool gGameKneeEnabled = true;
 bool gPanelOffSave = true;
 bool gIdleL3Save = true;
-volatile uint32_t gPanelOffParkMode = SHENG_CPUFREQ_PANEL_PARK_ECORES;
+volatile uint32_t gPanelOffParkMode = SHENG_CPUFREQ_PANEL_PARK_BOOT;
 uint32_t gLastAwdlPanelOff = 0u;
 bool gAntiLmhEnabled = true;
 bool gMemBcmGameCapEnabled = true;
@@ -1037,7 +1037,7 @@ void governorThread(void *, wait_result_t) {
         if (&sheng_sched_low_power)
             __atomic_store_n(&sheng_sched_low_power, policy.sched_low_power ? 1u : 0u, __ATOMIC_RELEASE);
         const uint32_t nowHid = hidActivity();
-        const bool highPerfUnthrottled = (powerMode == SHENG_PM_HIGH_POWER && !panelOff && liveThermLevel == 0u);
+        const bool highPerfUnthrottled = (powerMode == SHENG_PM_HIGH_POWER && !panelOff && liveThermLevel <= 1u);
         uint64_t highPerfHoldAbs = 0;
         if (highPerfUnthrottled) {
             uint32_t holdMs = __atomic_load_n(&native_boost_hold_ms, __ATOMIC_RELAXED);
@@ -1208,7 +1208,7 @@ void governorThread(void *, wait_result_t) {
             const unsigned effMax = sheng_cpufreq_effective_max_index(l.khz, l.count, d, policy.max_khz[d], effPolicyThermPct, effEFloorKHz);
             const uint32_t curKHz = levelKHz(l, cur[d]);
             const uint32_t stateKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
-            const bool highPerfFastRamp = (powerMode == SHENG_PM_HIGH_POWER && !panelOff && effPressure == 0u && d > 0u);
+            const bool highPerfFastRamp = (powerMode == SHENG_PM_HIGH_POWER && !panelOff && effPressure <= 1u && d > 0u);
             const uint64_t hispeedBusy = highPerfFastRamp ? 500ull : 700ull;
             unsigned want = effMax;
             if (busy[d] < hispeedBusy) {
@@ -1671,11 +1671,11 @@ extern "C" void sheng_cpufreq_probe(void) {
     static const char kArgIdleL3Save[] CF_RO_CONST = "cpufreq-idle-l3-save";
     PE_parse_boot_argn(kArgIdleL3Save, &idleL3Save, sizeof(idleL3Save));
     gIdleL3Save = (idleL3Save != 0);
-    unsigned brightSave = 1;
+    unsigned brightSave = 0;
     static const char kArgBrightSave[] CF_RO_CONST = "cpufreq-bright-save";
     PE_parse_boot_argn(kArgBrightSave, &brightSave, sizeof(brightSave));
     __atomic_store_n(&sheng_bright_save, brightSave != 0 ? 1u : 0u, __ATOMIC_RELEASE);
-    unsigned panelOffPark = SHENG_CPUFREQ_PANEL_PARK_ECORES;
+    unsigned panelOffPark = SHENG_CPUFREQ_PANEL_PARK_BOOT;
     static const char kArgPanelOffPark[] CF_RO_CONST = "cpufreq-panel-off-park";
     PE_parse_boot_argn(kArgPanelOffPark, &panelOffPark, sizeof(panelOffPark));
     if (panelOffPark > SHENG_CPUFREQ_PANEL_PARK_MAX) panelOffPark = SHENG_CPUFREQ_PANEL_PARK_MAX;

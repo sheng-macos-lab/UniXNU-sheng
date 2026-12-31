@@ -2768,7 +2768,7 @@ volatile uint32_t native_gpu_dcvs_windows[8];
 // Display-wait early governor wakeup & thermal protection telemetry:
 // [0] display wait hints, [1] early wakes, [2] display-bound boosts, [3] warm thermal-cap windows, [4] cooling windows.
 volatile uint32_t native_gpu_dcvs_extra[5];
-volatile uint32_t native_gpu_dcvs_min_level = 0;
+volatile uint32_t native_gpu_dcvs_min_level = 5;
 // Live 3-window (~48 ms) GPU busy share in per mille (0..1000) for CpuFreqProbe workload classification.
 volatile uint32_t sheng_gpu_busy_pm;
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
@@ -3065,7 +3065,7 @@ void gpuDcvsThread(void *, wait_result_t) {
                 if (cfg.active_floor < clampedMin) cfg.active_floor = clampedMin;
             }
         }
-        const bool highPerfUnthrottled = (powerMode == SHENG_GPU_PM_HIGH_POWER && !panelOff && thermLevel == 0u);
+        const bool highPerfUnthrottled = (powerMode == SHENG_GPU_PM_HIGH_POWER && !panelOff && thermLevel <= 1u);
         uint64_t effBoostAbs = boostAbs;
         if (highPerfUnthrottled) {
             uint32_t holdMs = (&native_boost_hold_ms) ? __atomic_load_n(&native_boost_hold_ms, __ATOMIC_RELAXED) : 500u;

@@ -1300,7 +1300,7 @@ void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
         native_wifi_aspm[5] = ((gDbi[kLinkControl / 4] & 0xffffu) << 16) | (gCfg[(gPcieCap + 0x10) / 4] & 0xffffu);
         __atomic_store_n(&gAspmSupported, (uint32_t)sup, __ATOMIC_RELEASE);
         __atomic_store_n(&gAspmReady, 1u, __ATOMIC_RELEASE);
-        uint32_t wantAspm = 0u;
+        uint32_t wantAspm = 1u;
         PE_parse_boot_argn("wifi-aspm", &wantAspm, sizeof wantAspm);
         if (wantAspm != 0u && gMsiAttached && sup) {
             (void)applyWifiAspmLocked(true);

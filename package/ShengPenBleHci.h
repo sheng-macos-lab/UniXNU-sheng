@@ -168,6 +168,13 @@ static inline void sheng_pen_ble_decode_notification(struct sheng_pen_ble_state 
 
     sheng_pen_ble_record_raw(st, now_ns, handle, val, val_len);
 
+    /* V5.1: 1-byte Focus Pen Pro squeeze notification (observed live: handle=0x002a, len=1, data=0x6e). */
+    if (val_len == 1 && val[0] == 0x6eu) {
+        st->squeeze_count++;
+        st->gesture_seq++;
+        return;
+    }
+
     /* Standard 8-byte HID Keyboard report ([mod, res, k0..k5]) from Focus Pen Pro:
      * 0x6e = F19 (P81c squeeze), 0x58 = Keypad Enter (P81c double-tap),
      * 0x4b = Page Up (barrel slide up), 0x4e = Page Down (barrel slide down). */

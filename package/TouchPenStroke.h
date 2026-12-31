@@ -28,7 +28,7 @@ constexpr uint64_t pressedPositionAgeNs = 150000000ull;     // 150 ms
 constexpr uint64_t freshPressedAgeNs = 200000000ull;        // 200 ms
 constexpr uint64_t edgePressedAgeNs = 300000000ull;         // 300 ms
 constexpr uint64_t contactEvidenceAgeNs = 50000000ull;      // 50 ms
-constexpr uint64_t pressedWakePollNs = 25000000ull;         // 25 ms
+constexpr uint64_t pressedWakePollNs = 8000000ull;          // 8 ms (V5.1)
 
 // BLE pressure windows: tighten from 500 ms slow-batch fallback to 240 ms once
 // low-latency BLE updates (< 60 ms spacing) are observed.
@@ -38,8 +38,8 @@ constexpr uint64_t pressureInputMaxAgeNs = 120000000ull;    // 120 ms onset fres
 constexpr uint64_t pressureFastGapNs = 60000000ull;         // 60 ms
 constexpr uint64_t pressureSlowGapNs = 120000000ull;        // 120 ms
 constexpr uint64_t pressureLeadNs = 8000000ull;             // 8 ms
-constexpr uint64_t pressureStartWaitNs = 16000000ull;       // 16 ms
-constexpr uint64_t liftConfirmNs = 16000000ull;             // 16 ms
+constexpr uint64_t pressureStartWaitNs = 5000000ull;        // 5 ms (V5.1)
+constexpr uint64_t liftConfirmNs = 5000000ull;              // 5 ms (V5.1)
 constexpr unsigned hoverMissLimit = 2u;
 
 static inline bool atRawPanelEdge(int rawX, int rawY) {
